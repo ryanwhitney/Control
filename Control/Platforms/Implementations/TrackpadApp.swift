@@ -72,8 +72,8 @@ enum PointerOp: Equatable {
 ///    still the one we saw then; any other reading means the Mac's own mouse
 ///    moved it, and that wins.
 ///  * One statement per line, each well under the PTY's ~1024-byte canonical
-///    line limit, and no `"` or `\`, so the same source also travels inside an
-///    AppleScript literal on the legacy transport.
+///    line limit, and no `"` or `\`, so the same source also fits the
+///    protocol's fallback, which carries it inside an AppleScript literal.
 enum PointerScript {
     static let setupStatements: [String] = [
         "ObjC.import('Cocoa')",

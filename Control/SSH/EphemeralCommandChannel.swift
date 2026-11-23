@@ -46,7 +46,7 @@ final class CommandGate {
     }
 }
 
-/// Runs one AppleScript on its own throwaway SSH exec channel: bash-wraps it,
+/// Runs one script (AppleScript unless told otherwise) on its own throwaway SSH exec channel: bash-wraps it,
 /// opens a session channel, execs `osascript`, completes with the output, and
 /// closes the channel. Fully isolated — the command can block (e.g. on a macOS
 /// permission dialog) without delaying any other command.
@@ -56,13 +56,17 @@ final class CommandGate {
 enum EphemeralCommandChannel {
 
     static func run(
-        _ appleScript: String,
+        _ script: String,
+        language: ScriptLanguage = .appleScript,
         on connection: Channel,
         description: String?,
         onConnectionLoss: (() -> Void)? = nil,
         completion: @escaping (Result<String, Error>) -> Void
     ) {
-        let command = ShellCommandUtilities.wrapAppleScriptForBash(appleScript)
+        let command = switch language {
+        case .appleScript: ShellCommandUtilities.wrapAppleScriptForBash(script)
+        case .javaScript: ShellCommandUtilities.wrapJavaScriptForBash(script)
+        }
         sshLog("Ephemeral channel: \(description ?? "command")")
 
         let childPromise = connection.eventLoop.makePromise(of: Channel.self)

@@ -432,11 +432,22 @@ class AppController: ObservableObject {
     /// `SSHClientProtocol.keepsJavaScriptState`.
     var keepsJavaScriptState: Bool { sshClient.keepsJavaScriptState }
 
-    /// Runs one trackpad command. Not logged per call: the pointer sends dozens
-    /// a second, which would bury everything else in the debug log.
-    func runPointerScript(_ script: String) async -> Result<String, Error> {
-        await sendToTransport(description: "trackpad") { client, completion in
-            client.executeJavaScript(script, description: "trackpad", completion: completion)
+    /// Hands one trackpad command to the transport before returning, so
+    /// commands keep the order they were made in; the reply arrives later, on
+    /// the main actor. Not logged per call: the pointer sends dozens a second,
+    /// which would bury everything else in the debug log.
+    func submitPointerScript(_ script: String, completion: @escaping @MainActor (Result<String, Error>) -> Void) {
+        guard isActive else {
+            completion(.failure(SSHError.channelError("Controller not active")))
+            return
+        }
+        sshClient.executeJavaScript(script, description: "trackpad") { [weak self] result in
+            Task { @MainActor in
+                if case .failure(let error) = result {
+                    self?.noteTransportFailure(error, description: "trackpad")
+                }
+                completion(result)
+            }
         }
     }
 
@@ -465,18 +476,24 @@ class AppController: ObservableObject {
 
             send(self.sshClient) { result in
                 if case .failure(let error) = result {
-                    let commandDesc = description ?? "command"
-                    appControllerLog("❌ SSH: \(commandDesc) failed - \(error)")
-
-                    if let connectionManager = self.sshClient as? SSHConnectionManager,
-                       connectionManager.isConnectionLossError(error) {
-                        appControllerLog("🚨 Connection lost - marking controller inactive")
-                        self.isActive = false
-                        connectionManager.handleConnectionLost(because: error)
-                    }
+                    self.noteTransportFailure(error, description: description)
                 }
                 continuation.resume(returning: result)
             }
+        }
+    }
+
+    /// Logs a failed command and, when it means the connection is gone, marks
+    /// the controller inactive and starts recovery.
+    private func noteTransportFailure(_ error: Error, description: String?) {
+        let commandDesc = description ?? "command"
+        appControllerLog("❌ SSH: \(commandDesc) failed - \(error)")
+
+        if let connectionManager = sshClient as? SSHConnectionManager,
+           connectionManager.isConnectionLossError(error) {
+            appControllerLog("🚨 Connection lost - marking controller inactive")
+            isActive = false
+            connectionManager.handleConnectionLost(because: error)
         }
     }
     

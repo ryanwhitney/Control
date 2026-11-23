@@ -93,13 +93,31 @@ class LegacySSHClient: SSHClientProtocol {
         }
     }
 
-    private func runOnEphemeralChannel(_ command: String, description: String?, completion: @escaping (Result<String, Error>) -> Void) {
+    /// A fresh `osascript -l JavaScript` per call, through the same gate as
+    /// everything else. No state carries over, so `keepsJavaScriptState` stays
+    /// false and the setup rides along each time.
+    func executeJavaScript(_ script: String, description: String?, completion: @escaping (Result<String, Error>) -> Void) {
+        commandGate.run { [weak self] finished in
+            guard let self else {
+                finished()
+                completion(.failure(SSHError.channelNotConnected))
+                return
+            }
+            self.runOnEphemeralChannel(script, language: .javaScript, description: description) { result in
+                finished()
+                completion(result)
+            }
+        }
+    }
+
+    private func runOnEphemeralChannel(_ command: String, language: ScriptLanguage = .appleScript, description: String?, completion: @escaping (Result<String, Error>) -> Void) {
         guard let connection = connection else {
             completion(.failure(SSHError.channelNotConnected))
             return
         }
         EphemeralCommandChannel.run(
             command,
+            language: language,
             on: connection,
             description: description,
             onConnectionLoss: { [weak self] in self?.disconnect() },

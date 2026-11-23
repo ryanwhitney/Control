@@ -212,7 +212,7 @@ struct PointerScriptTests {
     @Test func setupStaysWithinTheTransportsLimits() {
         for statement in PointerScript.setupStatements {
             #expect(statement.utf8.count < 900, "the PTY truncates lines near 1024 bytes")
-            #expect(!statement.contains("\""), "the legacy transport carries it in an AppleScript literal")
+            #expect(!statement.contains("\""), "the run script fallback carries it in an AppleScript literal")
             #expect(!statement.contains("\\"))
             #expect(!statement.contains("\n"))
             let isASCII = statement.unicodeScalars.allSatisfy { $0.isASCII }
@@ -270,31 +270,56 @@ struct PointerScriptTests {
 
 @MainActor
 struct RemotePointerTests {
-    /// Records each script; answers with `reply`, or the success output.
+    /// Records each script as it's handed over, so the order is the order
+    /// submitted, and answers it: with the next of `replies`, or success.
+    /// With `holdsReplies`, answers wait until `releaseAll()`.
+    @MainActor
     final class Recorder {
         var scripts: [String] = []
         var replies: [Result<String, Error>] = []
-        var gate: CheckedContinuation<Void, Never>?
-        var holdsFirst = false
+        var holdsReplies = false
+        private var held: [() -> Void] = []
 
-        func run(_ script: String) async -> Result<String, Error> {
+        func run(_ script: String, _ done: @escaping @MainActor (Result<String, Error>) -> Void) {
             scripts.append(script)
-            if holdsFirst, scripts.count == 1 {
-                await withCheckedContinuation { gate = $0 }
+            let reply = replies.isEmpty ? .success(PointerScript.successOutput) : replies.removeFirst()
+            let answer = { done(reply) }
+            if holdsReplies {
+                held.append(answer)
+            } else {
+                Task { @MainActor in answer() }
             }
-            return replies.isEmpty ? .success(PointerScript.successOutput) : replies.removeFirst()
         }
+
+        func releaseAll() {
+            holdsReplies = false
+            let waiting = held
+            held.removeAll()
+            waiting.forEach { $0() }
+        }
+    }
+
+    /// Time, advanced by hand so frame pacing is deterministic.
+    final class Clock {
+        var now: CFTimeInterval = 100
+        func nextFrame() { now += 1.0 / 60 }
     }
 
     private func settle() async {
         for _ in 0..<20 { await Task.yield() }
     }
 
-    @Test func setupGoesOnceThenStaysOff() async {
+    private func makePointer(_ clock: Clock) -> RemotePointer {
+        RemotePointer(now: { clock.now }, ticks: false)
+    }
+
+    @Test func setupGoesWithTheFirstCommandOnly() async {
         let recorder = Recorder()
-        let pointer = RemotePointer()
+        let clock = Clock()
+        let pointer = makePointer(clock)
         pointer.send([.click(.left, count: 1)], keepsState: true, via: recorder.run)
-        await settle()
+        clock.nextFrame()
+        // Sent before the first reply: it runs behind the setup anyway.
         pointer.send([.click(.left, count: 1)], keepsState: true, via: recorder.run)
         await settle()
         #expect(recorder.scripts.count == 2)
@@ -302,40 +327,88 @@ struct RemotePointerTests {
         #expect(recorder.scripts[1] == "TP.c(0,1)")
     }
 
-    @Test func legacyCarriesSetupEveryTime() async {
+    @Test func oneSendPerFrame() async {
         let recorder = Recorder()
-        let pointer = RemotePointer()
-        pointer.send([.click(.left, count: 1)], keepsState: false, via: recorder.run)
+        let clock = Clock()
+        let pointer = makePointer(clock)
+        pointer.send([.move(dx: 1, dy: 0)], keepsState: true, via: recorder.run)
+        pointer.send([.move(dx: 2, dy: 0)], keepsState: true, via: recorder.run)
+        pointer.send([.move(dx: 3, dy: 0)], keepsState: true, via: recorder.run)
         await settle()
+        #expect(recorder.scripts.count == 1, "the same frame: the rest waits and merges")
+        clock.nextFrame()
+        pointer.pump()
+        await settle()
+        #expect(recorder.scripts.count == 2)
+        #expect(recorder.scripts[1] == "TP.m(5.00,0.00,0)")
+    }
+
+    @Test func thePipelineHoldsFourAndMergesTheRest() async {
+        let recorder = Recorder()
+        recorder.holdsReplies = true
+        let clock = Clock()
+        let pointer = makePointer(clock)
+        for _ in 0..<8 {
+            pointer.send([.move(dx: 1, dy: 0)], keepsState: true, via: recorder.run)
+            clock.nextFrame()
+            pointer.pump()
+        }
+        await settle()
+        #expect(recorder.scripts.count == SSHClient.pointerCommandsInFlight)
+        recorder.releaseAll()
+        await settle()
+        #expect(recorder.scripts.count == SSHClient.pointerCommandsInFlight + 1)
+        #expect(recorder.scripts.last == "TP.m(4.00,0.00,0)")
+    }
+
+    @Test func legacyKeepsOneInFlightAndCarriesSetupEveryTime() async {
+        let recorder = Recorder()
+        recorder.holdsReplies = true
+        let clock = Clock()
+        let pointer = makePointer(clock)
         pointer.send([.click(.left, count: 1)], keepsState: false, via: recorder.run)
+        clock.nextFrame()
+        pointer.send([.click(.right, count: 1)], keepsState: false, via: recorder.run)
+        await settle()
+        #expect(recorder.scripts.count == 1, "per-call interpreters could finish out of order")
+        recorder.releaseAll()
         await settle()
         #expect(recorder.scripts.count == 2)
         #expect(recorder.scripts.allSatisfy { $0.hasPrefix(PointerScript.setupStatements[0]) })
+        #expect(recorder.scripts[1].hasSuffix("TP.c(1,1)"))
     }
 
-    @Test func aFreshInterpreterGetsSetupAndTheSameOpsAgain() async {
+    @Test func aScriptErrorBringsTheSetupBack() async {
         let recorder = Recorder()
-        let pointer = RemotePointer()
+        let clock = Clock()
+        let pointer = makePointer(clock)
         pointer.send([.click(.left, count: 1)], keepsState: true, via: recorder.run)
         await settle()
         recorder.replies = [.success("Error: ReferenceError: Can't find variable: TP")]
+        clock.nextFrame()
         pointer.send([.move(dx: 2, dy: 0)], keepsState: true, via: recorder.run)
+        await settle()
+        clock.nextFrame()
+        pointer.send([.move(dx: 1, dy: 0)], keepsState: true, via: recorder.run)
         await settle()
         #expect(recorder.scripts.count == 3)
         #expect(recorder.scripts[1] == "TP.m(2.00,0.00,0)")
         #expect(recorder.scripts[2].hasPrefix(PointerScript.setupStatements[0]))
-        #expect(recorder.scripts[2].hasSuffix("TP.m(2.00,0.00,0)"))
+        #expect(recorder.scripts[2].hasSuffix("TP.m(1.00,0.00,0)"))
     }
 
-    @Test func aLostReleaseGoesWithTheNextCommandAndStaleMovesDont() async {
+    @Test func aLostReleaseIsRestatedAndStaleMovesDropped() async {
         let recorder = Recorder()
-        let pointer = RemotePointer()
+        let clock = Clock()
+        let pointer = makePointer(clock)
         pointer.send([.press, .move(dx: 5, dy: 0)], keepsState: true, via: recorder.run)
         await settle()
         recorder.replies = [.failure(SSHError.channelError("Connection closed"))]
+        clock.nextFrame()
         pointer.send([.move(dx: 5, dy: 0), .release], keepsState: true, via: recorder.run)
         await settle()
-        #expect(recorder.scripts.count == 2, "a failure stops the loop instead of retrying")
+        #expect(recorder.scripts.count == 2)
+        clock.nextFrame()
         pointer.send([.move(dx: 1, dy: 0)], keepsState: true, via: recorder.run)
         await settle()
         #expect(recorder.scripts.count == 3)
@@ -346,25 +419,19 @@ struct RemotePointerTests {
     @Test func aDeadConnectionDoesNotSpin() async {
         let recorder = Recorder()
         recorder.replies = Array(repeating: .failure(SSHError.channelError("Controller not active")), count: 50)
-        let pointer = RemotePointer()
-        pointer.send([.press, .release, .move(dx: 1, dy: 0)], keepsState: true, via: recorder.run)
+        let clock = Clock()
+        let pointer = makePointer(clock)
+        pointer.send([.press, .move(dx: 1, dy: 0)], keepsState: true, via: recorder.run)
+        clock.nextFrame()
+        pointer.send([.move(dx: 1, dy: 0), .release, .move(dx: 1, dy: 0)], keepsState: true, via: recorder.run)
         await settle()
-        #expect(recorder.scripts.count == 1)
-    }
-
-    @Test func movesMadeWhileSendingMergeIntoTheNextCommand() async {
-        let recorder = Recorder()
-        recorder.holdsFirst = true
-        let pointer = RemotePointer()
-        pointer.send([.click(.left, count: 1)], keepsState: true, via: recorder.run)
-        await settle()
-        for _ in 0..<10 {
-            pointer.send([.move(dx: 1, dy: 0.5)], keepsState: true, via: recorder.run)
+        for _ in 0..<5 {
+            clock.nextFrame()
+            pointer.pump()
+            await settle()
         }
-        recorder.gate?.resume()
-        await settle()
+        // Both batches went out before either failed; nothing goes after.
         #expect(recorder.scripts.count == 2)
-        #expect(recorder.scripts[1] == "TP.m(10.00,5.00,0)")
     }
 }
 

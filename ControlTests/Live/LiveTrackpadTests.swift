@@ -41,4 +41,46 @@ extension LiveIntegrationTests {
         }
         #expect(abs(moved - (start + step)) < 1, "pointer went from \(start) to \(moved), expected \(start + step)")
     }
+
+    /// The pointer channel takes several commands before the first reply; each
+    /// reply must still reach its own caller, on both transports.
+    @Test(arguments: LiveEnvironment.Transport.allCases)
+    func pointerRepliesStayMatchedWhenPipelined(_ transport: LiveEnvironment.Transport) async throws {
+        let env = try await LivePool.shared.env(transport)
+        let replies = await withTaskGroup(of: (Int, String).self) { group in
+            for index in 0..<12 {
+                group.addTask {
+                    let result: Result<String, Error> = await withCheckedContinuation { continuation in
+                        env.client.executeJavaScript("\(index)*3", description: "live-test") { continuation.resume(returning: $0) }
+                    }
+                    let output = (try? result.get())?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "failed"
+                    return (index, output)
+                }
+            }
+            var collected: [Int: String] = [:]
+            for await (index, output) in group { collected[index] = output }
+            return collected
+        }
+        for index in 0..<12 {
+            #expect(replies[index] == String(index * 3), "command \(index) got \(replies[index] ?? "nothing")")
+        }
+    }
+
+    /// Submitted back to back without waiting, pointer commands must run on
+    /// the Mac in the order made: a click overtaking the move before it would
+    /// land in the wrong place. Only the in-order transport promises this.
+    @Test func pointerCommandsRunInTheOrderSubmitted() async throws {
+        let env = try await LivePool.shared.env(.streaming)
+        try #require(env.client.keepsJavaScriptState)
+        let order: String = await withCheckedContinuation { continuation in
+            env.client.executeJavaScript("var ORDER=[]", description: "live-test") { _ in }
+            for index in 0..<20 {
+                env.client.executeJavaScript("ORDER.push(\(index))", description: "live-test") { _ in }
+            }
+            env.client.executeJavaScript("ORDER.join('-')", description: "live-test") { result in
+                continuation.resume(returning: (try? result.get()) ?? "failed")
+            }
+        }
+        #expect(order.trimmingCharacters(in: .whitespacesAndNewlines) == (0..<20).map(String.init).joined(separator: "-"))
+    }
 }

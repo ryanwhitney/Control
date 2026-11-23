@@ -24,8 +24,11 @@ protocol SSHClientProtocol {
     func executeJavaScript(_ script: String, description: String?, completion: @escaping (Result<String, Error>) -> Void)
 
     /// True when one JavaScript interpreter serves every `executeJavaScript`
-    /// call, so what a script defines is there for the next. Callers must still
-    /// cope with losing it: a reconnect or rebuild starts a fresh interpreter.
+    /// call, in the order they were made, so what a script defines is there for
+    /// the next and calls can be sent without waiting for replies. Callers must
+    /// still cope with losing it: a reconnect or rebuild starts a fresh one.
+    /// False when each call gets its own interpreter: they run concurrently
+    /// and can finish in any order.
     var keepsJavaScriptState: Bool { get }
 }
 
