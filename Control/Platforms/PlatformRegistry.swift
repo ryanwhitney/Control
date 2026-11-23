@@ -8,6 +8,7 @@ class PlatformRegistry: ObservableObject {
     // This order is the pager's order, and Choose Apps lists it the same way.
     static let allPlatforms: [any AppPlatform] = [
         KeyboardApp(),
+        TrackpadApp(),
         QuickTimeApp(),
         TVApp(),
         MusicApp(),

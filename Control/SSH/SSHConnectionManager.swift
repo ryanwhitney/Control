@@ -188,6 +188,10 @@ class SSHConnectionManager: ObservableObject, SSHClientProtocol {
         sshClient.serializesAppCommands
     }
 
+    nonisolated var keepsJavaScriptState: Bool {
+        sshClient.keepsJavaScriptState
+    }
+
     /// Builds the SSH transport for the selected connection method.
     private static func makeTransport(for method: ConnectionMethod) -> SSHClientProtocol {
         switch method {
@@ -508,6 +512,16 @@ class SSHConnectionManager: ObservableObject, SSHClientProtocol {
         // Note activity so the heartbeat loop speeds up its pings (no Task hop).
         lastActivityAt = Date()
         client.executeCommandOnDedicatedChannel(channelKey, command, description: description) { [weak self] result in
+            if case .success = result {
+                self?.noteCommandResponded()
+            }
+            completion(result)
+        }
+    }
+
+    nonisolated func executeJavaScript(_ script: String, description: String?, completion: @escaping (Result<String, Error>) -> Void) {
+        lastActivityAt = Date()
+        client.executeJavaScript(script, description: description) { [weak self] result in
             if case .success = result {
                 self?.noteCommandResponded()
             }

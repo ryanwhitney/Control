@@ -13,7 +13,7 @@ class SSHClient: SSHClientProtocol, @unchecked Sendable {
     private let stateLock = NSLock()
     private var connection: Channel?
 
-    /// Executors keyed by physical channel name (e.g. "system", "heartbeat", "app-0")
+    /// Executors keyed by physical channel name (e.g. "system", "heartbeat", "app-0", "pointer")
     private var dedicatedExecutors: [String: ChannelExecutor] = [:]
 
     /// Retrieve an existing executor or create a new one based on the logical key.
@@ -34,7 +34,8 @@ class SSHClient: SSHClientProtocol, @unchecked Sendable {
             throw SSHError.channelNotConnected
         }
 
-        let executor = ChannelExecutor(connection: connection, channelKey: executorKey)
+        let language: ScriptLanguage = executorKey == Self.pointerKey ? .javaScript : .appleScript
+        let executor = ChannelExecutor(connection: connection, channelKey: executorKey, language: language)
         dedicatedExecutors[executorKey] = executor
         sshLog("☕︎ Channel '\(executorKey)' ready")
         return executor
@@ -84,7 +85,8 @@ class SSHClient: SSHClientProtocol, @unchecked Sendable {
     }
 
     /// Cap keeps ephemeral channels + the persistent ones (system, heartbeat,
-    /// app-0) comfortably under sshd's MaxSessions (default 10).
+    /// app-0, and pointer once the trackpad is used) under sshd's MaxSessions
+    /// (default 10).
     private let isolatedGate = CommandGate(maxInFlight: 4)
 
     /// Isolated commands bypass the shared interpreter entirely: each runs on
@@ -105,6 +107,17 @@ class SSHClient: SSHClientProtocol, @unchecked Sendable {
             }
         }
     }
+
+    /// The pointer's own interpreter: 0.1 ms per event, against ~36 ms for a
+    /// `run script` on the AppleScript channel, which starts a fresh JavaScript
+    /// interpreter each time.
+    func executeJavaScript(_ script: String, description: String?, completion: @escaping (Result<String, Error>) -> Void) {
+        executeCommandOnDedicatedChannel(Self.pointerKey, script, description: description, completion: completion)
+    }
+
+    var keepsJavaScriptState: Bool { true }
+
+    private static let pointerKey = "pointer"
 
     init() {
         self.group = MultiThreadedEventLoopGroup(numberOfThreads: 1)
@@ -181,6 +194,7 @@ class SSHClient: SSHClientProtocol, @unchecked Sendable {
     private func physicalKey(for logicalKey: String) -> String {
         if logicalKey == "system" { return "system" }
         if logicalKey == "heartbeat" { return "heartbeat" }
+        if logicalKey == Self.pointerKey { return Self.pointerKey }
         return "app-0"
     }
 }

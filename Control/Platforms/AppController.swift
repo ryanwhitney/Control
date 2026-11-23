@@ -426,23 +426,48 @@ class AppController: ObservableObject {
         }
     }
     
+    // MARK: - Pointer
+
+    /// True when the pointer's JavaScript survives between calls; see
+    /// `SSHClientProtocol.keepsJavaScriptState`.
+    var keepsJavaScriptState: Bool { sshClient.keepsJavaScriptState }
+
+    /// Runs one trackpad command. Not logged per call: the pointer sends dozens
+    /// a second, which would bury everything else in the debug log.
+    func runPointerScript(_ script: String) async -> Result<String, Error> {
+        await sendToTransport(description: "trackpad") { client, completion in
+            client.executeJavaScript(script, description: "trackpad", completion: completion)
+        }
+    }
+
     private func executeCommand(_ command: String, channelKey: String, description: String? = nil) async -> Result<String, Error> {
+        await sendToTransport(description: description) { client, completion in
+            client.executeCommandOnDedicatedChannel(channelKey, command, description: description, completion: completion)
+        }
+    }
+
+    /// One command over the transport, marking the controller inactive and
+    /// starting recovery when the failure means the connection is gone.
+    private func sendToTransport(
+        description: String?,
+        _ send: (SSHClientProtocol, @escaping (Result<String, Error>) -> Void) -> Void
+    ) async -> Result<String, Error> {
         guard isActive else {
             appControllerLog("⚠️ Controller not active, skipping command")
             return .failure(SSHError.channelError("Controller not active"))
         }
-        
+
         return await withCheckedContinuation { [weak self] continuation in
             guard let self = self else {
                 continuation.resume(returning: .failure(SSHError.channelError("AppController was deallocated")))
                 return
             }
-            
-            self.sshClient.executeCommandOnDedicatedChannel(channelKey, command, description: description) { result in
+
+            send(self.sshClient) { result in
                 if case .failure(let error) = result {
                     let commandDesc = description ?? "command"
                     appControllerLog("❌ SSH: \(commandDesc) failed - \(error)")
-                    
+
                     if let connectionManager = self.sshClient as? SSHConnectionManager,
                        connectionManager.isConnectionLossError(error) {
                         appControllerLog("🚨 Connection lost - marking controller inactive")

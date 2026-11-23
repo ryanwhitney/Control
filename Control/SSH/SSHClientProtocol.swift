@@ -17,6 +17,16 @@ protocol SSHClientProtocol {
     /// queue behind itself. False when each command gets its own channel
     /// (legacy), where a bulk refresh runs concurrently and is fine.
     var serializesAppCommands: Bool { get }
+
+    /// Runs JavaScript for Automation on the pointer channel, apart from the
+    /// AppleScript channels so pointer traffic never queues behind a status
+    /// read. Its output comes back the way AppleScript's does.
+    func executeJavaScript(_ script: String, description: String?, completion: @escaping (Result<String, Error>) -> Void)
+
+    /// True when one JavaScript interpreter serves every `executeJavaScript`
+    /// call, so what a script defines is there for the next. Callers must still
+    /// cope with losing it: a reconnect or rebuild starts a fresh interpreter.
+    var keepsJavaScriptState: Bool { get }
 }
 
 // Default implementation for optional description parameter
@@ -34,4 +44,13 @@ extension SSHClientProtocol {
     /// Streaming is the default transport and serialises app commands on one
     /// channel. Transports that open a channel per command override this.
     var serializesAppCommands: Bool { true }
+
+    /// One fresh interpreter per call, through AppleScript's `run script`, for
+    /// transports without a JavaScript channel. The script must not contain
+    /// `"` or `\`, which would end or escape the literal it travels in.
+    func executeJavaScript(_ script: String, description: String?, completion: @escaping (Result<String, Error>) -> Void) {
+        executeCommandOnDedicatedChannel("pointer", "run script \"\(script)\" in \"JavaScript\"", description: description, completion: completion)
+    }
+
+    var keepsJavaScriptState: Bool { false }
 }

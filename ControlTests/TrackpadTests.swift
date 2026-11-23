@@ -1,0 +1,375 @@
+import CoreGraphics
+import Foundation
+import Testing
+@testable import Control
+
+/// The trackpad's gestures, the JavaScript they become, and the sender's
+/// setup-and-retry handling. Hermetic; the live suite posts for real.
+struct TrackpadGestureTests {
+    private let a = CGPoint(x: 100, y: 100)
+    private let b = CGPoint(x: 160, y: 100)
+
+    @Test func tapClicks() {
+        var gestures = TrackpadGestures()
+        #expect(gestures.update(touches: [a], at: 0).isEmpty)
+        #expect(gestures.update(touches: [], at: 0.1) == [.click(.left, count: 1)])
+    }
+
+    @Test func tapsInQuickSuccessionCountUp() {
+        var gestures = TrackpadGestures()
+        _ = gestures.update(touches: [a], at: 0)
+        _ = gestures.update(touches: [], at: 0.08)
+        _ = gestures.update(touches: [a], at: 0.2)
+        #expect(gestures.update(touches: [], at: 0.28) == [.click(.left, count: 2)])
+        _ = gestures.update(touches: [a], at: 0.4)
+        #expect(gestures.update(touches: [], at: 0.48) == [.click(.left, count: 3)])
+    }
+
+    @Test func slowTapsAreSingleClicks() {
+        var gestures = TrackpadGestures()
+        _ = gestures.update(touches: [a], at: 0)
+        _ = gestures.update(touches: [], at: 0.08)
+        _ = gestures.update(touches: [a], at: 1)
+        #expect(gestures.update(touches: [], at: 1.08) == [.click(.left, count: 1)])
+    }
+
+    @Test func aLongPressIsNotATap() {
+        var gestures = TrackpadGestures()
+        _ = gestures.update(touches: [a], at: 0)
+        #expect(gestures.update(touches: [], at: 0.6).isEmpty)
+    }
+
+    @Test func jitterUnderTheSlopStillClicks() {
+        var gestures = TrackpadGestures()
+        _ = gestures.update(touches: [a], at: 0)
+        #expect(gestures.update(touches: [CGPoint(x: 104, y: 103)], at: 0.05).isEmpty)
+        #expect(gestures.update(touches: [], at: 0.1) == [.click(.left, count: 1)])
+    }
+
+    @Test func movingSendsEverythingSinceTouchDown() throws {
+        var gestures = TrackpadGestures()
+        _ = gestures.update(touches: [a], at: 0)
+        let ops = gestures.update(touches: [CGPoint(x: 120, y: 100)], at: 0.05)
+        let move = try #require(ops.first)
+        guard case .move(let dx, let dy) = move else {
+            Issue.record("expected a move, got \(move)")
+            return
+        }
+        #expect(dx >= 20, "the slop's 20pt arrive whole, accelerated")
+        #expect(dy == 0)
+        #expect(gestures.update(touches: [], at: 0.1).isEmpty, "a move isn't a tap")
+    }
+
+    @Test func fasterMovementTravelsFurther() {
+        func distance(movingBy step: CGFloat, every interval: TimeInterval) -> Double {
+            var gestures = TrackpadGestures()
+            var total = 0.0
+            var x = a.x
+            _ = gestures.update(touches: [a], at: 0)
+            for i in 1...10 {
+                x += step
+                for case .move(let dx, _) in gestures.update(touches: [CGPoint(x: x, y: a.y)], at: Double(i) * interval) {
+                    total += dx
+                }
+            }
+            return total
+        }
+        // The same 100pt of finger travel, slowly and quickly.
+        #expect(distance(movingBy: 10, every: 0.1) < distance(movingBy: 10, every: 0.008))
+    }
+
+    @Test func aRestingFingerNudgesWithLittleMovement() {
+        var gestures = TrackpadGestures()
+        _ = gestures.update(touches: [a], at: 0)
+        #expect(gestures.update(touches: [a], at: 0.3).isEmpty)
+        let ops = gestures.update(touches: [CGPoint(x: 103, y: 100)], at: 0.35)
+        #expect(ops.count == 1)
+        if case .move = ops.first {} else { Issue.record("expected a move, got \(ops)") }
+    }
+
+    @Test func tapThenTouchAndMoveDrags() {
+        var gestures = TrackpadGestures()
+        _ = gestures.update(touches: [a], at: 0)
+        #expect(gestures.update(touches: [], at: 0.08) == [.click(.left, count: 1)])
+        _ = gestures.update(touches: [a], at: 0.2)
+        let started = gestures.update(touches: [CGPoint(x: 130, y: 100)], at: 0.25)
+        #expect(started.first == .press)
+        #expect(started.count == 2)
+        #expect(gestures.isDragging)
+        let moved = gestures.update(touches: [CGPoint(x: 150, y: 100)], at: 0.3)
+        if case .move = moved.first {} else { Issue.record("expected a drag move, got \(moved)") }
+        #expect(gestures.update(touches: [], at: 0.4) == [.release])
+        #expect(!gestures.isDragging)
+    }
+
+    @Test func aDragDoesNotStartAfterTheWindow() {
+        var gestures = TrackpadGestures()
+        _ = gestures.update(touches: [a], at: 0)
+        _ = gestures.update(touches: [], at: 0.08)
+        _ = gestures.update(touches: [a], at: 0.8)
+        let ops = gestures.update(touches: [CGPoint(x: 130, y: 100)], at: 0.85)
+        #expect(!ops.contains(.press))
+    }
+
+    @Test func cancellingADragReleasesTheButton() {
+        var gestures = TrackpadGestures()
+        _ = gestures.update(touches: [a], at: 0)
+        _ = gestures.update(touches: [], at: 0.08)
+        _ = gestures.update(touches: [a], at: 0.2)
+        _ = gestures.update(touches: [CGPoint(x: 130, y: 100)], at: 0.25)
+        #expect(gestures.cancel() == [.release])
+        #expect(gestures.cancel().isEmpty)
+    }
+
+    @Test func twoFingerTapRightClicks() {
+        var gestures = TrackpadGestures()
+        _ = gestures.update(touches: [a, b], at: 0)
+        #expect(gestures.update(touches: [], at: 0.1) == [.click(.right, count: 1)])
+    }
+
+    @Test func twoFingersLiftingApartStillRightClick() {
+        var gestures = TrackpadGestures()
+        _ = gestures.update(touches: [a], at: 0)
+        _ = gestures.update(touches: [a, b], at: 0.02)
+        _ = gestures.update(touches: [b], at: 0.1)
+        #expect(gestures.update(touches: [], at: 0.13) == [.click(.right, count: 1)])
+    }
+
+    @Test func aSecondFingerLandingIsNotMovement() {
+        var gestures = TrackpadGestures()
+        _ = gestures.update(touches: [a], at: 0)
+        // The centroid jumps 30pt; nothing should scroll or move.
+        #expect(gestures.update(touches: [a, b], at: 0.02).isEmpty)
+        #expect(gestures.update(touches: [a, b], at: 0.04).isEmpty)
+    }
+
+    @Test func twoFingersScrollWithTheContent() throws {
+        var gestures = TrackpadGestures()
+        _ = gestures.update(touches: [a, b], at: 0)
+        let ops = gestures.update(touches: [a.offset(dy: 30), b.offset(dy: 30)], at: 0.05)
+        let scroll = try #require(ops.first)
+        guard case .scroll(let dx, let dy) = scroll else {
+            Issue.record("expected a scroll, got \(scroll)")
+            return
+        }
+        #expect(dx == 0)
+        #expect(dy > 30, "fingers moving down move the content down, scaled")
+        #expect(gestures.update(touches: [], at: 0.3).isEmpty)
+    }
+
+    @Test func theFingerLeftAfterAScrollDoesNotPoint() {
+        var gestures = TrackpadGestures()
+        _ = gestures.update(touches: [a, b], at: 0)
+        _ = gestures.update(touches: [a.offset(dy: 30), b.offset(dy: 30)], at: 0.05)
+        _ = gestures.update(touches: [a.offset(dy: 30)], at: 0.1)
+        #expect(gestures.update(touches: [a.offset(dy: 90)], at: 0.15).isEmpty)
+    }
+
+    @Test func aFlickCoastsAndSlowsToAStop() {
+        var gestures = TrackpadGestures()
+        _ = gestures.update(touches: [a, b], at: 0)
+        var time = 0.0
+        for step in 1...6 {
+            time += 0.016
+            let dy = CGFloat(step) * 20
+            _ = gestures.update(touches: [a.offset(dy: dy), b.offset(dy: dy)], at: time)
+        }
+        _ = gestures.update(touches: [], at: time + 0.01)
+        #expect(gestures.coastVelocity != nil)
+
+        time += 0.01
+        var coasted = 0.0
+        var frames = 0
+        while gestures.coastVelocity != nil, frames < 1000 {
+            time += 1.0 / 60
+            for case .scroll(_, let dy) in gestures.coast(at: time) { coasted += dy }
+            frames += 1
+        }
+        #expect(coasted > 0)
+        #expect(frames < 1000, "the coast must end")
+    }
+
+    @Test func aStoppedScrollDoesNotCoast() {
+        var gestures = TrackpadGestures()
+        _ = gestures.update(touches: [a, b], at: 0)
+        _ = gestures.update(touches: [a.offset(dy: 40), b.offset(dy: 40)], at: 0.05)
+        _ = gestures.update(touches: [], at: 0.5)
+        #expect(gestures.coastVelocity == nil)
+    }
+
+    @Test func touchingAgainStopsACoast() {
+        var gestures = TrackpadGestures()
+        _ = gestures.update(touches: [a, b], at: 0)
+        _ = gestures.update(touches: [a.offset(dy: 40), b.offset(dy: 40)], at: 0.016)
+        _ = gestures.update(touches: [], at: 0.02)
+        #expect(gestures.coastVelocity != nil)
+        _ = gestures.update(touches: [a], at: 0.1)
+        #expect(gestures.coastVelocity == nil)
+    }
+}
+
+struct PointerScriptTests {
+    @Test func setupStaysWithinTheTransportsLimits() {
+        for statement in PointerScript.setupStatements {
+            #expect(statement.utf8.count < 900, "the PTY truncates lines near 1024 bytes")
+            #expect(!statement.contains("\""), "the legacy transport carries it in an AppleScript literal")
+            #expect(!statement.contains("\\"))
+            #expect(!statement.contains("\n"))
+            let isASCII = statement.unicodeScalars.allSatisfy { $0.isASCII }
+            #expect(isASCII)
+        }
+    }
+
+    @Test func opsBecomeOneLineOfCalls() {
+        var held = false
+        var remainder: (dx: Double, dy: Double) = (0, 0)
+        let line = PointerScript.line(
+            for: [.move(dx: 1.5, dy: -2), .click(.left, count: 2), .click(.right, count: 1)],
+            held: &held,
+            scrollRemainder: &remainder
+        )
+        #expect(line == "TP.m(1.50,-2.00,0);TP.c(0,2);TP.c(1,1)")
+    }
+
+    @Test func movesDuringADragPostAsDrags() {
+        var held = false
+        var remainder: (dx: Double, dy: Double) = (0, 0)
+        let first = PointerScript.line(for: [.press, .move(dx: 3, dy: 0)], held: &held, scrollRemainder: &remainder)
+        #expect(first == "TP.b(1);TP.m(3.00,0.00,1)")
+        #expect(held)
+        let second = PointerScript.line(for: [.move(dx: 1, dy: 1), .release, .move(dx: 1, dy: 0)], held: &held, scrollRemainder: &remainder)
+        #expect(second == "TP.m(1.00,1.00,1);TP.b(0);TP.m(1.00,0.00,0)")
+        #expect(!held)
+    }
+
+    @Test func scrollFractionsCarryOver() {
+        var held = false
+        var remainder: (dx: Double, dy: Double) = (0, 0)
+        #expect(PointerScript.line(for: [.scroll(dx: 0, dy: 0.6)], held: &held, scrollRemainder: &remainder) == nil)
+        #expect(PointerScript.line(for: [.scroll(dx: 0, dy: 0.6)], held: &held, scrollRemainder: &remainder) == "TP.s(0,1)")
+        #expect(abs(remainder.dy - 0.2) < 0.0001)
+        #expect(PointerScript.line(for: [.scroll(dx: -2.5, dy: 0)], held: &held, scrollRemainder: &remainder) == "TP.s(-2,0)")
+    }
+
+    @Test func numbersUseAPeriodWhateverTheLocale() {
+        var held = false
+        var remainder: (dx: Double, dy: Double) = (0, 0)
+        let line = PointerScript.line(for: [.move(dx: 0.25, dy: 10)], held: &held, scrollRemainder: &remainder)
+        #expect(line == "TP.m(0.25,10.00,0)")
+    }
+
+    @Test func setupRidesAsLinesOrAsOne() {
+        let streaming = PointerScript.command("TP.c(0,1)", includingSetup: true, keepsState: true)
+        #expect(streaming.components(separatedBy: "\n").count == PointerScript.setupStatements.count + 1)
+        let legacy = PointerScript.command("TP.c(0,1)", includingSetup: true, keepsState: false)
+        #expect(!legacy.contains("\n"))
+        #expect(legacy.hasSuffix(";TP.c(0,1)"))
+        #expect(PointerScript.command("TP.c(0,1)", includingSetup: false, keepsState: true) == "TP.c(0,1)")
+    }
+}
+
+@MainActor
+struct RemotePointerTests {
+    /// Records each script; answers with `reply`, or the success output.
+    final class Recorder {
+        var scripts: [String] = []
+        var replies: [Result<String, Error>] = []
+        var gate: CheckedContinuation<Void, Never>?
+        var holdsFirst = false
+
+        func run(_ script: String) async -> Result<String, Error> {
+            scripts.append(script)
+            if holdsFirst, scripts.count == 1 {
+                await withCheckedContinuation { gate = $0 }
+            }
+            return replies.isEmpty ? .success(PointerScript.successOutput) : replies.removeFirst()
+        }
+    }
+
+    private func settle() async {
+        for _ in 0..<20 { await Task.yield() }
+    }
+
+    @Test func setupGoesOnceThenStaysOff() async {
+        let recorder = Recorder()
+        let pointer = RemotePointer()
+        pointer.send([.click(.left, count: 1)], keepsState: true, via: recorder.run)
+        await settle()
+        pointer.send([.click(.left, count: 1)], keepsState: true, via: recorder.run)
+        await settle()
+        #expect(recorder.scripts.count == 2)
+        #expect(recorder.scripts[0].hasPrefix(PointerScript.setupStatements[0]))
+        #expect(recorder.scripts[1] == "TP.c(0,1)")
+    }
+
+    @Test func legacyCarriesSetupEveryTime() async {
+        let recorder = Recorder()
+        let pointer = RemotePointer()
+        pointer.send([.click(.left, count: 1)], keepsState: false, via: recorder.run)
+        await settle()
+        pointer.send([.click(.left, count: 1)], keepsState: false, via: recorder.run)
+        await settle()
+        #expect(recorder.scripts.count == 2)
+        #expect(recorder.scripts.allSatisfy { $0.hasPrefix(PointerScript.setupStatements[0]) })
+    }
+
+    @Test func aFreshInterpreterGetsSetupAndTheSameOpsAgain() async {
+        let recorder = Recorder()
+        let pointer = RemotePointer()
+        pointer.send([.click(.left, count: 1)], keepsState: true, via: recorder.run)
+        await settle()
+        recorder.replies = [.success("Error: ReferenceError: Can't find variable: TP")]
+        pointer.send([.move(dx: 2, dy: 0)], keepsState: true, via: recorder.run)
+        await settle()
+        #expect(recorder.scripts.count == 3)
+        #expect(recorder.scripts[1] == "TP.m(2.00,0.00,0)")
+        #expect(recorder.scripts[2].hasPrefix(PointerScript.setupStatements[0]))
+        #expect(recorder.scripts[2].hasSuffix("TP.m(2.00,0.00,0)"))
+    }
+
+    @Test func aLostReleaseGoesWithTheNextCommandAndStaleMovesDont() async {
+        let recorder = Recorder()
+        let pointer = RemotePointer()
+        pointer.send([.press, .move(dx: 5, dy: 0)], keepsState: true, via: recorder.run)
+        await settle()
+        recorder.replies = [.failure(SSHError.channelError("Connection closed"))]
+        pointer.send([.move(dx: 5, dy: 0), .release], keepsState: true, via: recorder.run)
+        await settle()
+        #expect(recorder.scripts.count == 2, "a failure stops the loop instead of retrying")
+        pointer.send([.move(dx: 1, dy: 0)], keepsState: true, via: recorder.run)
+        await settle()
+        #expect(recorder.scripts.count == 3)
+        #expect(recorder.scripts[2].hasPrefix(PointerScript.setupStatements[0]), "a fresh interpreter may follow")
+        #expect(recorder.scripts[2].hasSuffix("TP.b(0);TP.m(1.00,0.00,0)"))
+    }
+
+    @Test func aDeadConnectionDoesNotSpin() async {
+        let recorder = Recorder()
+        recorder.replies = Array(repeating: .failure(SSHError.channelError("Controller not active")), count: 50)
+        let pointer = RemotePointer()
+        pointer.send([.press, .release, .move(dx: 1, dy: 0)], keepsState: true, via: recorder.run)
+        await settle()
+        #expect(recorder.scripts.count == 1)
+    }
+
+    @Test func movesMadeWhileSendingMergeIntoTheNextCommand() async {
+        let recorder = Recorder()
+        recorder.holdsFirst = true
+        let pointer = RemotePointer()
+        pointer.send([.click(.left, count: 1)], keepsState: true, via: recorder.run)
+        await settle()
+        for _ in 0..<10 {
+            pointer.send([.move(dx: 1, dy: 0.5)], keepsState: true, via: recorder.run)
+        }
+        recorder.gate?.resume()
+        await settle()
+        #expect(recorder.scripts.count == 2)
+        #expect(recorder.scripts[1] == "TP.m(10.00,5.00,0)")
+    }
+}
+
+private extension CGPoint {
+    func offset(dx: CGFloat = 0, dy: CGFloat = 0) -> CGPoint {
+        CGPoint(x: x + dx, y: y + dy)
+    }
+}

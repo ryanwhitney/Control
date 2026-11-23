@@ -3,10 +3,39 @@ import NIOSSH
 import NIOCore
 import os
 
-/// Actor that serialises AppleScript commands on a dedicated SSH *child-channel*.
+/// The language an executor's interpreter speaks. JavaScript replies in the
+/// same `=> value` / `!! error` lines, and the sentinel is a string literal in
+/// both, so only the interpreter and the comment syntax differ.
+enum ScriptLanguage: Sendable {
+    case appleScript
+    case javaScript
+
+    fileprivate var interpreterCommand: String {
+        switch self {
+        case .appleScript: return "/usr/bin/osascript -s s -l AppleScript -i"
+        case .javaScript: return "/usr/bin/osascript -s s -l JavaScript -i"
+        }
+    }
+
+    fileprivate var commentPrefix: String {
+        switch self {
+        case .appleScript: return "--"
+        case .javaScript: return "//"
+        }
+    }
+
+    fileprivate var warmUpCommand: String {
+        switch self {
+        case .appleScript: return "return 0"
+        case .javaScript: return "0"
+        }
+    }
+}
+
+/// Actor that serialises script commands on a dedicated SSH *child-channel*.
 /// For each physical key (`system`, `heartbeat`, `app-0`, …) we open an interactive
-/// session – a PTY running `/usr/bin/osascript -s s -l AppleScript -i` and keep it
-/// alive for the lifetime of the executor.  Every command is streamed into that
+/// session – a PTY running `osascript -i` (AppleScript, or JavaScript for the
+/// pointer channel) and keep it alive for the lifetime of the executor.  Every command is streamed into that
 /// interpreter, demarcated with a unique sentinel so responses can be matched back
 /// to their promises.
 ///
@@ -36,6 +65,7 @@ actor ChannelExecutor {
     private var nextShellWaiterId = 0
     private var shellHandler: StreamingShellHandler
     private let channelKey: String
+    private let language: ScriptLanguage
     /// Bumped on every rebuild so a late setup callback from a torn-down
     /// channel can't set or fail the shell that replaced it.
     private var shellGeneration = 0
@@ -77,7 +107,7 @@ actor ChannelExecutor {
     /// Command watchdog duration.  AppleScript can legitimately take >2 s under load.
     private let commandTimeoutSeconds: TimeAmount = .seconds(6)
     
-    init(connection: Channel, channelKey: String) {
+    init(connection: Channel, channelKey: String, language: ScriptLanguage = .appleScript) {
         self.executorId = ChannelExecutor.idCounter.withLock { next in
             let value = next
             next += 1
@@ -86,15 +116,16 @@ actor ChannelExecutor {
 
         self.connection = connection
         self.channelKey = channelKey
+        self.language = language
         let handler = StreamingShellHandler()
         self.shellHandler = handler
-        setupShellChannel(connection: connection, handler: handler, generation: 0)
+        setupShellChannel(connection: connection, handler: handler, generation: 0, language: language)
     }
 
     /// Opens the interactive shell session for the given handler/generation.
     /// Called from init and from every rebuild. `nonisolated` (dependencies are
     /// passed in) so the actor init can call it synchronously.
-    private nonisolated func setupShellChannel(connection: Channel, handler: StreamingShellHandler, generation: Int) {
+    private nonisolated func setupShellChannel(connection: Channel, handler: StreamingShellHandler, generation: Int, language: ScriptLanguage) {
         let promise = connection.eventLoop.makePromise(of: Channel.self)
         connection.pipeline.handler(type: NIOSSHHandler.self)
             .flatMap { sshHandler -> EventLoopFuture<Channel> in
@@ -111,8 +142,7 @@ actor ChannelExecutor {
                 Task { [weak self] in
                     await self?.setShellChannel(chan, generation: generation)
                 }
-                // Always use the interactive AppleScript shell
-                return setupInteractiveShell(channel: chan, command: "/usr/bin/osascript -s s -l AppleScript -i")
+                return setupInteractiveShell(channel: chan, command: language.interpreterCommand)
             }
             .whenComplete { [weak self] result in
                 guard let self = self else { return }
@@ -137,7 +167,7 @@ actor ChannelExecutor {
         shellChannel = nil
         shellFailed = false
         shellHandler = StreamingShellHandler()
-        setupShellChannel(connection: connection, handler: shellHandler, generation: shellGeneration)
+        setupShellChannel(connection: connection, handler: shellHandler, generation: shellGeneration, language: language)
     }
 
     /// Executes `command` by queueing it. Exactly one command is inflight on the interactive shell.
@@ -147,7 +177,7 @@ actor ChannelExecutor {
             // Mark as warmed-up immediately to avoid recursion.
             isWarmedUp = true
             // Fire a synchronous warm-up round-trip and ignore the result.
-            _ = await run(command: "return 0", description: "warm-up")
+            _ = await run(command: language.warmUpCommand, description: "warm-up")
             // After the warm-up completes, proceed with the actual command below.
         }
 
@@ -167,7 +197,7 @@ actor ChannelExecutor {
 
         // The sentinel is [A-Z0-9_] only, so it needs no escaping inside the
         // AppleScript string literal appended after the command.
-        let payload = "-- \(cmdIdHex) \(description ?? "")\n\(cleanCommand)\n\n\"\(sentinel)\"\n\n"
+        let payload = "\(language.commentPrefix) \(cmdIdHex) \(description ?? "")\n\(cleanCommand)\n\n\"\(sentinel)\"\n\n"
         
         return await withCheckedContinuation { [weak self] continuation in
             guard let self = self else {

@@ -46,15 +46,18 @@ struct PlatformControl: View {
     /// 1 on phones, so no phone path below is affected.
     private var controlScale: CGFloat { isPad ? 1.4 : 1 }
 
-    // Four rows to the transport row's one, so it gets less of the portrait
-    // whitespace or its bottom row lands under the volume slider.
     private var isKeyPad: Bool { platform.controlStyle == .keyPad }
+
+    // The key pad and the trackpad are four rows tall to the transport row's
+    // one, so they get less of the portrait whitespace or their bottom lands
+    // under the volume slider.
+    private var hasTallControls: Bool { platform.controlStyle != .transport }
 
     // Landscape keeps these tight so the controls get the remaining height,
     // which the key pad sizes its caps from.
     private var titleBottomPadding: CGFloat {
         if isPhoneLandscape { return 4 }
-        return (isKeyPad ? 20 : 50) * controlScale
+        return (hasTallControls ? 20 : 50) * controlScale
     }
 
     /// Sits the fix-it button clear of the readout rather than tucked under it.
@@ -67,7 +70,7 @@ struct PlatformControl: View {
     /// anything taller clips off the top.
     private var readoutBottomPadding: CGFloat {
         if isPhoneLandscape { return 4 }
-        let base = (isKeyPad ? 24 : 60) * controlScale
+        let base = (hasTallControls ? 24 : 60) * controlScale
         guard state.permissionKind != nil else { return base }
         return max(8, base - Self.permissionButtonAllowance)
     }
@@ -122,7 +125,7 @@ struct PlatformControl: View {
 
     var body: some View {
         VStack(spacing: isPhoneLandscape ? 0 : 16 * controlScale) {
-            VStack(spacing: isKeyPad ? 0 : 4) {
+            VStack(spacing: hasTallControls ? 0 : 4) {
                 HStack {
                     Text(platform.name)
                         .font(isPad ? .title : .body)
@@ -174,7 +177,7 @@ struct PlatformControl: View {
                             .multilineTextAlignment(.center)
                             .id("\(platform.name)_title")
                             .frame(maxWidth: .infinity)
-                        if !isKeyPad { Text(state.subtitle)
+                        if !hasTallControls { Text(state.subtitle)
                                 .fontWeight(.semibold)
                                 .lineLimit(2)
                                 .multilineTextAlignment(.center)
@@ -185,8 +188,8 @@ struct PlatformControl: View {
                     .accessibilityElement(children: .combine)
                     .font(isPad ? .title2 : .callout)
                     .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, minHeight: isPhoneLandscape || isKeyPad ? 0 : 40 * controlScale)
-                    .padding(.horizontal, isPhoneLandscape || isKeyPad ? 64 : 10)
+                    .frame(maxWidth: .infinity, minHeight: isPhoneLandscape || hasTallControls ? 0 : 40 * controlScale)
+                    .padding(.horizontal, isPhoneLandscape || hasTallControls ? 64 : 10)
                     .transition(.opacity)
                     .animation(.spring(response: 0.4, dampingFraction: 0.8), value: state.title)
                     .animation(.spring(response: 0.4, dampingFraction: 0.8), value: state.subtitle)
@@ -226,18 +229,25 @@ struct PlatformControl: View {
                         sizeScale: controlScale,
                         isVisible: selectedIndex == pageIndex && !showingKeyPadEditor && permissionHelpKind == nil
                     )
+                case .trackpad:
+                    TrackpadControl(
+                        platform: platform,
+                        isCompact: isPhoneLandscape,
+                        sizeScale: controlScale,
+                        isVisible: selectedIndex == pageIndex && permissionHelpKind == nil
+                    )
                 }
             }
             // Landscape: the controls take the remaining height, the key pad
             // top-aligned under the readout and transport rows centred.
             .frame(
                 maxHeight: isPhoneLandscape ? .infinity : nil,
-                alignment: isKeyPad && isPhoneLandscape ? .top : .center
+                alignment: hasTallControls && isPhoneLandscape ? .top : .center
             )
             // Puts back what the clearance below gave up, so transport rows keep
             // their position while the dots stay lower. The key pad keeps the
             // space: its portrait height is fixed.
-            .padding(.top, isPhoneLandscape || isKeyPad ? 0 : 0 * controlScale)
+            .padding(.top, isPhoneLandscape || hasTallControls ? 0 : 0 * controlScale)
             // Keeps the controls clear of the dots, which overlay the pager's
             // bottom edge 14pt below its slot (see ControlView).
             .padding(.bottom, isPhoneLandscape ? 40 : 40 * controlScale)
