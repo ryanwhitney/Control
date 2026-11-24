@@ -482,9 +482,12 @@ struct StreamingPointerTests {
         #expect(!pointer.send([.click(.left, count: 1)], at: 1, via: opener.open))
     }
 
-    @Test func opsGoAsTimestampedLinesInOrder() throws {
+    @Test func opsGoAsTimestampedLinesInOrder() async throws {
         let opener = Opener()
         let pointer = StreamingPointer()
+        pointer.prepare(via: opener.open)
+        opener.lineHandlers[0]("r")
+        await settle()
         #expect(pointer.send([.move(dx: 1.5, dy: -2), .click(.right, count: 1)], at: 2.5, via: opener.open))
         #expect(pointer.send([.press, .scroll(dx: 0, dy: 3), .release], at: 2.6, via: opener.open))
         let stream = try #require(opener.streams.first)
@@ -494,16 +497,18 @@ struct StreamingPointerTests {
 
     @Test func aStreamReplacedMidDragHearsTheButtonFirst() async throws {
         let opener = Opener()
-        let pointer = StreamingPointer()
+        let pointer = StreamingPointer(now: { 5 })
         _ = pointer.send([.press], at: 1, via: opener.open)
         opener.lineHandlers[0]("r")
         await settle()
         opener.closeHandlers[0]()
         await settle()
         _ = pointer.send([.move(dx: 2, dy: 0)], at: 2, via: opener.open)
+        opener.lineHandlers[1]("r")
+        await settle()
         let replacement = try #require(opener.streams.last)
         #expect(opener.streams.count == 2)
-        #expect(replacement.written == "d 2000.0\nm 2000.0 2.00 0.00\n")
+        #expect(replacement.written == "d 5000.0\nm 5000.0 2.00 0.00\n")
     }
 
     @Test func twoFailedStartsHandOverToCommands() async {
@@ -540,9 +545,27 @@ struct StreamingPointerTests {
         #expect(opener.streams[0].closed)
         opener.closeHandlers[0]()
         await settle()
+        opener.lineHandlers[1]("r")
+        await settle()
         _ = pointer.send([.click(.left, count: 1)], at: 1, via: opener.open)
         #expect(opener.streams.count == 2, "the open stream is still the second")
         #expect(try #require(opener.streams.last).written == "c 1000.0 0 1\n")
+    }
+
+    @Test func touchesBeforeTheMacIsReadyGoAsOneCatchUp() async throws {
+        let opener = Opener()
+        let pointer = StreamingPointer(now: { 9 })
+        pointer.prepare(via: opener.open)
+        _ = pointer.send([.move(dx: 1, dy: 2), .move(dx: 3, dy: -1)], at: 1, via: opener.open)
+        _ = pointer.send([.move(dx: 1, dy: 0), .click(.left, count: 1)], at: 1.1, via: opener.open)
+        _ = pointer.send([.scroll(dx: 0, dy: 4), .scroll(dx: 0, dy: 1), .move(dx: 2, dy: 2)], at: 1.2, via: opener.open)
+        let stream = try #require(opener.streams.first)
+        #expect(stream.written.isEmpty)
+        opener.lineHandlers[0]("r")
+        await settle()
+        #expect(stream.written == "m 9000.0 5.00 1.00\nc 9000.0 0 1\ns 9000.0 0.00 5.00\nm 9000.0 2.00 2.00\n")
+        _ = pointer.send([.move(dx: 1, dy: 1)], at: 9.5, via: opener.open)
+        #expect(stream.written.hasSuffix("m 9500.0 1.00 1.00\n"), "once ready, ops go as they come")
     }
 
     @Test func leavingThePageClosesTheStream() {

@@ -4,10 +4,10 @@ import Foundation
 /// phone. Events are posted from JavaScript on the pointer channel (see
 /// `PointerScript`), never through this platform's AppleScript actions.
 ///
-/// It has no app of its own, so the readout borrows Keyboard's: the frontmost
-/// app's name, plus the assistive-access guard. Posting events needs the same
-/// Accessibility grant, and a refused `CGEventPost` fails silently, so that
-/// guard is the only place a missing grant can surface.
+/// It has no app of its own, so its readout is blank. The status check is
+/// still Keyboard's, for its assistive-access guard: posting events needs the
+/// same Accessibility grant, and a refused `CGEventPost` fails silently, so
+/// that guard is the only place a missing grant can surface.
 struct TrackpadApp: AppPlatform {
     let id = "trackpad"
     let name = "Trackpad"
@@ -32,7 +32,9 @@ struct TrackpadApp: AppPlatform {
 
     func actionWithStatus(_ action: AppAction) -> String { fetchState() }
 
-    func parseState(_ output: String) -> AppState { readout.parseState(output) }
+    /// Blank: the frontmost app's name, which the check also returns, isn't
+    /// the trackpad's to show.
+    func parseState(_ output: String) -> AppState { AppState(title: "", subtitle: "") }
 }
 
 enum PointerButton: Equatable {

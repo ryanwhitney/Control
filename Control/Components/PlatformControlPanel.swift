@@ -19,6 +19,8 @@ struct PlatformControl: View {
     @State private var showingExperimentalAlert = false
     @State private var showingKeyPadEditor = false
     @State private var permissionHelpKind: PermissionKind?
+    @State private var showingCompatibilityInfo = false
+    @ObservedObject private var connectionManager = SSHConnectionManager.shared
     @Environment(\.verticalSizeClass) var verticalSizeClass
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
@@ -171,28 +173,35 @@ struct PlatformControl: View {
                 }
                 .padding(.bottom, titleBottomPadding)
                 VStack(spacing: Self.permissionButtonGap) {
-                    VStack(alignment: .center) {
-                        Text(state.title)
-                            .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
-                            .multilineTextAlignment(.center)
-                            .id("\(platform.name)_title")
-                            .frame(maxWidth: .infinity)
-                        if !hasTallControls { Text(state.subtitle)
-                                .fontWeight(.semibold)
-                                .lineLimit(2)
+                    if showsCompatibilityNote {
+                        compatibilityNote
+                    } else {
+                        VStack(alignment: .center) {
+                            // A space when blank, so the line keeps its height and
+                            // the controls stay where the neighbouring pages have them.
+                            Text(state.title.isEmpty ? " " : state.title)
+                                .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
                                 .multilineTextAlignment(.center)
-                                .id("\(platform.name)_subtitle")
+                                .id("\(platform.name)_title")
                                 .frame(maxWidth: .infinity)
+                            if !hasTallControls { Text(state.subtitle)
+                                    .fontWeight(.semibold)
+                                    .lineLimit(2)
+                                    .multilineTextAlignment(.center)
+                                    .id("\(platform.name)_subtitle")
+                                    .frame(maxWidth: .infinity)
+                            }
                         }
+                        .accessibilityElement(children: .combine)
+                        .accessibilityHidden(state.title.isEmpty && state.subtitle.isEmpty)
+                        .font(isPad ? .title2 : .callout)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, minHeight: isPhoneLandscape || hasTallControls ? 0 : 40 * controlScale)
+                        .padding(.horizontal, isPhoneLandscape || hasTallControls ? 64 : 10)
+                        .transition(.opacity)
+                        .animation(.spring(response: 0.4, dampingFraction: 0.8), value: state.title)
+                        .animation(.spring(response: 0.4, dampingFraction: 0.8), value: state.subtitle)
                     }
-                    .accessibilityElement(children: .combine)
-                    .font(isPad ? .title2 : .callout)
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, minHeight: isPhoneLandscape || hasTallControls ? 0 : 40 * controlScale)
-                    .padding(.horizontal, isPhoneLandscape || hasTallControls ? 64 : 10)
-                    .transition(.opacity)
-                    .animation(.spring(response: 0.4, dampingFraction: 0.8), value: state.title)
-                    .animation(.spring(response: 0.4, dampingFraction: 0.8), value: state.subtitle)
 
                     // Outside the readout, which combines its children — a
                     // button folded into that can't be activated.
@@ -234,7 +243,7 @@ struct PlatformControl: View {
                         platform: platform,
                         isCompact: isPhoneLandscape,
                         sizeScale: controlScale,
-                        isVisible: selectedIndex == pageIndex && permissionHelpKind == nil
+                        isVisible: selectedIndex == pageIndex && permissionHelpKind == nil && !showingCompatibilityInfo
                     )
                 }
             }
@@ -273,6 +282,37 @@ struct PlatformControl: View {
         .sheet(item: $permissionHelpKind) { kind in
             PermissionsHelpSheet(kind: kind)
         }
+        .sheet(isPresented: $showingCompatibilityInfo) {
+            TrackpadCompatibilityInfo()
+        }
+    }
+
+    /// Compatibility sends each move as a command of its own, which the
+    /// trackpad shows more than any other page, so it says why, in place of a
+    /// readout it doesn't have. A missing permission comes first.
+    private var showsCompatibilityNote: Bool {
+        platform.controlStyle == .trackpad
+            && state.permissionKind == nil
+            && connectionManager.activeConnectionMethod == .compatibility
+    }
+
+    private var compatibilityNote: some View {
+        Button {
+            showingCompatibilityInfo = true
+        } label: {
+            HStack(spacing: 4) {
+                Text("Compatibility Mode")
+                    .foregroundStyle(.secondary)
+                Image(systemName: "info.circle")
+                    .foregroundStyle(.tint)
+                    .accessibilityHidden(true)
+            }
+            .font(isPad ? .title2 : .callout)
+            .frame(maxWidth: .infinity)
+        }
+        .buttonStyle(.plain)
+        .accessibilityHint("Explains why the pointer moves less smoothly")
+        .transition(.opacity)
     }
 }
 

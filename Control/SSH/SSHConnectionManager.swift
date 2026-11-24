@@ -54,7 +54,8 @@ class SSHConnectionManager: ObservableObject, SSHClientProtocol {
     /// The transport the *current* connection was built with. Used to decide
     /// whether an unresponsive connection is a streaming-layer failure worth
     /// auto-falling-back (vs. a Compatibility connection, which we leave alone).
-    private var activeConnectionMethod: ConnectionMethod?
+    /// Published for the trackpad page, which says when it's in Compatibility.
+    @Published private(set) var activeConnectionMethod: ConnectionMethod?
     /// Transient, non-persisted transport override applied on the next connect.
     /// Set when we auto-fall-back to Compatibility for a Mac whose Fast/streaming
     /// layer is broken; lasts the app session unless the user makes an explicit

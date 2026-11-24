@@ -14,9 +14,9 @@ struct TrackpadControl: View {
     @State private var pointer = RemotePointer()
     @State private var stream = StreamingPointer()
     @State private var isTouching = false
-    @State private var readoutRefresh: Task<Void, Never>?
+    @ObservedObject private var preferences = UserPreferences.shared
 
-    private static let cornerRadius: CGFloat = 32
+    private static let cornerRadius: CGFloat = 30
 
     var body: some View {
         sized
@@ -45,10 +45,15 @@ struct TrackpadControl: View {
     }
 
     private var surface: some View {
-        TrackpadSurface(isEnabled: isVisible, onOps: send, onTouchingChanged: { isTouching = $0 })
+        TrackpadSurface(
+            isEnabled: isVisible,
+            glowTint: UIColor(preferences.tintColorValue),
+            onOps: send,
+            onTouchingChanged: { isTouching = $0 }
+        )
             .background {
                 RoundedRectangle(cornerRadius: Self.cornerRadius, style: .continuous)
-                    .fill(.tint.opacity(isTouching ? 0.16 : 0.08))
+                    .fill(.tint.opacity(isTouching ? 0.20 : 0.15))
                     .overlay {
                         RoundedRectangle(cornerRadius: Self.cornerRadius, style: .continuous)
                             .strokeBorder(.tint.opacity(0.05), lineWidth: 1)
@@ -76,27 +81,12 @@ struct TrackpadControl: View {
                 controller.submitPointerScript(script, completion: done)
             }
         }
-        if ops.contains(where: \.isClick) { refreshReadoutSoon() }
     }
 
     private var openStream: StreamingPointer.Open {
         let controller = controller
         return { command, onLine, onClose in
             controller.openPointerStream(command: command, onLine: onLine, onClose: onClose)
-        }
-    }
-
-    /// A click can bring another app forward, and the readout names the
-    /// frontmost one. Waits for the Mac to switch, and a run of clicks reads
-    /// once, after the last.
-    private func refreshReadoutSoon() {
-        readoutRefresh?.cancel()
-        let controller = controller
-        let platform = platform
-        readoutRefresh = Task {
-            try? await Task.sleep(nanoseconds: 400_000_000)
-            guard !Task.isCancelled else { return }
-            await controller.updateState(for: platform, force: true)
         }
     }
 
@@ -120,17 +110,20 @@ struct TrackpadControl: View {
 /// at once, nor keep the pager from taking a horizontal drag.
 private struct TrackpadSurface: UIViewRepresentable {
     let isEnabled: Bool
+    let glowTint: UIColor
     let onOps: ([PointerOp], CFTimeInterval) -> Void
     let onTouchingChanged: (Bool) -> Void
 
     func makeUIView(context: Context) -> TrackpadTouchView {
         let view = TrackpadTouchView()
+        view.glowTint = glowTint
         view.onOps = onOps
         view.onTouchingChanged = onTouchingChanged
         return view
     }
 
     func updateUIView(_ view: TrackpadTouchView, context: Context) {
+        if view.glowTint != glowTint { view.glowTint = glowTint }
         view.onOps = onOps
         view.onTouchingChanged = onTouchingChanged
         // Deferred: cancelling reports back into SwiftUI state, which can't
@@ -149,9 +142,27 @@ final class TrackpadTouchView: UIView {
     /// With the time they happened, on the touch clock (`CACurrentMediaTime`).
     var onOps: ([PointerOp], CFTimeInterval) -> Void = { _, _ in }
     var onTouchingChanged: (Bool) -> Void = { _ in }
+    /// The theme color, which `Color.accentColor` doesn't follow in UIKit.
+    var glowTint: UIColor = .tintColor {
+        didSet { prepareGlow() }
+    }
 
     private var gestures = TrackpadGestures()
     private var activeTouches = Set<UITouch>()
+    private var glows: [ObjectIdentifier: JellyGlow] = [:]
+    private var glowImage: CGImage?
+    private var glowImageColor: UIColor?
+    /// Lifted, still fading, and still settling as they fade.
+    private var leavingGlows: [JellyGlow] = []
+    private var glowLink: CADisplayLink?
+    private var lastGlowStep: CFTimeInterval?
+    private static let glowRadius: CGFloat = 500
+    /// The tint's opacity from the center (0) out to the radius (1).
+    private static let glowStops: [(location: Double, alpha: Double)] = [(0, 0.025), (0.45, 0.0025), (1, 0)]
+    /// The surface's own fill change on touch, so both arrive together.
+    private static let glowFadeIn: CFTimeInterval = 0.12
+    /// Lingers after the finger lifts.
+    private static let glowFadeOut: CFTimeInterval = 0.36
     private var coastLink: CADisplayLink?
     private let clickFeedback = UIImpactFeedbackGenerator(style: .light)
     private let dragFeedback = UIImpactFeedbackGenerator(style: .medium)
@@ -172,6 +183,10 @@ final class TrackpadTouchView: UIView {
         isMultipleTouchEnabled = true
         backgroundColor = .clear
         addGestureRecognizer(pagerBlocker)
+        // The tint can differ between light and dark.
+        registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (view: TrackpadTouchView, _) in
+            view.prepareGlow()
+        }
     }
 
     required init?(coder: NSCoder) {
@@ -182,8 +197,11 @@ final class TrackpadTouchView: UIView {
         super.didMoveToWindow()
         guard window != nil else {
             cancelGesture()
+            glowLink?.invalidate()
+            glowLink = nil
             return
         }
+        prepareGlow()
         var ancestor = superview
         while let view = ancestor {
             if let scrollView = view as? UIScrollView {
@@ -221,6 +239,7 @@ final class TrackpadTouchView: UIView {
         activeTouches.removeAll()
         stopCoasting()
         emit(gestures.cancel(), at: CACurrentMediaTime())
+        updateGlows()
         if wasTouching { onTouchingChanged(false) }
     }
 
@@ -229,8 +248,107 @@ final class TrackpadTouchView: UIView {
         let time = event?.timestamp ?? CACurrentMediaTime()
         let points = activeTouches.map { $0.location(in: self) }
         emit(gestures.update(touches: points, at: time), at: time)
+        updateGlows()
         if gestures.isTouching != wasTouching { onTouchingChanged(gestures.isTouching) }
         if gestures.coastVelocity != nil { startCoasting() }
+    }
+
+    /// Layers, not SwiftUI, so following a finger costs no view updates. Each
+    /// glow chases its finger on `glowLink`; this only moves the targets.
+    private func updateGlows() {
+        let live = Dictionary(uniqueKeysWithValues: activeTouches.map { (ObjectIdentifier($0), $0) })
+        for (id, touch) in live {
+            let location = touch.location(in: self)
+            if let glow = glows[id] {
+                glow.target = location
+            } else {
+                glows[id] = addGlow(at: location)
+            }
+        }
+        for (id, glow) in glows where live[id] == nil {
+            glows[id] = nil
+            leavingGlows.append(glow)
+            fade(glow.layer, in: false)
+            DispatchQueue.main.asyncAfter(deadline: .now() + Self.glowFadeOut) { [weak self] in
+                glow.layer.removeFromSuperlayer()
+                self?.leavingGlows.removeAll { $0 === glow }
+            }
+        }
+        if !glows.isEmpty || !leavingGlows.isEmpty { startGlowLink() }
+    }
+
+    private func addGlow(at location: CGPoint) -> JellyGlow {
+        let layer = CALayer()
+        // Until it's drawn, an empty layer: the glow appears when it is.
+        layer.contents = glowImage
+        layer.contentsScale = 1
+        // Linear filtering would average the dither away.
+        layer.magnificationFilter = .nearest
+        layer.compositingFilter = "plusL"
+        layer.bounds = CGRect(x: 0, y: 0, width: Self.glowRadius * 2, height: Self.glowRadius * 2)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer.position = location
+        self.layer.addSublayer(layer)
+        CATransaction.commit()
+        fade(layer, in: true)
+        return JellyGlow(layer: layer, at: location)
+    }
+
+    private var glowColor: UIColor {
+        glowTint.resolvedColor(with: traitCollection)
+    }
+
+    /// Draws the glow for the current color, if it isn't already. The old
+    /// color's glow stays meanwhile.
+    private func prepareGlow() {
+        let color = glowColor
+        guard color != glowImageColor else { return }
+        glowImageColor = color
+        GlowImage.image(color: color, radius: Self.glowRadius, stops: Self.glowStops) { [weak self] image in
+            guard let self, self.glowImageColor == color else { return }
+            self.glowImage = image
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            for glow in Array(self.glows.values) + self.leavingGlows { glow.layer.contents = image }
+            CATransaction.commit()
+        }
+    }
+
+    private func fade(_ glow: CALayer, in fadingIn: Bool) {
+        let animation = CABasicAnimation(keyPath: "opacity")
+        // A finger lifted mid fade-in fades out from where it got to.
+        animation.fromValue = fadingIn ? 0 : glow.presentation()?.opacity ?? 1
+        animation.toValue = fadingIn ? 1 : 0
+        animation.duration = fadingIn ? Self.glowFadeIn : Self.glowFadeOut
+        animation.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        glow.opacity = fadingIn ? 1 : 0
+        glow.add(animation, forKey: "fade")
+    }
+
+    private func startGlowLink() {
+        guard glowLink == nil else { return }
+        let link = CADisplayLink(target: self, selector: #selector(glowStep(_:)))
+        link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
+        link.add(to: .main, forMode: .common)
+        glowLink = link
+        lastGlowStep = nil
+    }
+
+    @objc private func glowStep(_ link: CADisplayLink) {
+        let all = Array(glows.values) + leavingGlows
+        guard !all.isEmpty else {
+            link.invalidate()
+            glowLink = nil
+            return
+        }
+        // Where this frame will be shown, so the glow keeps up with the finger.
+        let dt = lastGlowStep.map { link.targetTimestamp - $0 } ?? link.targetTimestamp - link.timestamp
+        lastGlowStep = link.targetTimestamp
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for glow in all { glow.step(by: dt) }
+        CATransaction.commit()
     }
 
     private func emit(_ ops: [PointerOp], at time: CFTimeInterval) {
@@ -258,6 +376,204 @@ final class TrackpadTouchView: UIView {
     @objc private func coastStep(_ link: CADisplayLink) {
         emit(gestures.coast(at: link.timestamp), at: link.timestamp)
         if gestures.coastVelocity == nil { stopCoasting() }
+    }
+}
+
+/// The glow's falloff, drawn here rather than by `CAGradientLayer` so it can
+/// be dithered. A 10% tint fading out over hundreds of points spans only a
+/// couple dozen 8-bit steps, which show as rings; noise of about a step,
+/// added before rounding, turns them into grain too fine to see. Drawn at
+/// one pixel per point, the size of the dither's grain, and kept per color.
+@MainActor
+enum GlowImage {
+    typealias Stops = [(location: Double, alpha: Double)]
+
+    private static var cache: [String: CGImage] = [:]
+    private static var waiting: [String: [(CGImage?) -> Void]] = [:]
+
+    /// Drawn off the main thread: a debug build takes a good fraction of a
+    /// second, and touches can't wait for it. `ready` runs on the main
+    /// thread, at once if it's drawn already.
+    static func image(color: UIColor, radius: CGFloat, stops: Stops, ready: @escaping (CGImage?) -> Void) {
+        let (key, rgb, size) = describe(color, radius, stops)
+        if let image = cache[key] { return ready(image) }
+        let first = waiting[key] == nil
+        waiting[key, default: []].append(ready)
+        guard first else { return }
+        DispatchQueue.global(qos: .userInitiated).async {
+            let image = render(rgb: rgb, size: size, stops: stops)
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    cache[key] = image
+                    waiting.removeValue(forKey: key)?.forEach { $0(image) }
+                }
+            }
+        }
+    }
+
+    private static func describe(
+        _ color: UIColor, _ radius: CGFloat, _ stops: Stops
+    ) -> (key: String, rgb: [Double], size: Int) {
+        let sRGB = CGColorSpace(name: CGColorSpace.sRGB)!
+        let components = color.cgColor.converted(to: sRGB, intent: .defaultIntent, options: nil)?.components ?? [0, 0, 0, 1]
+        let rgb = components.prefix(3).map { min(max(Double($0), 0), 1) }
+        let size = Int((radius * 2).rounded(.up))
+        let key = "\(rgb) \(size) \(stops.map { "\($0.location):\($0.alpha)" })"
+        return (key, rgb, size)
+    }
+
+    nonisolated private static func render(rgb: [Double], size: Int, stops: Stops) -> CGImage? {
+        guard size > 0, stops.count >= 2 else { return nil }
+        let half = Double(size) / 2
+        // The falloff by distance, in quarter pixels, so the loop below only
+        // looks it up: it runs a million times, unoptimized in debug builds.
+        let steps = Int(half * 4) + 1
+        let profile = (0..<steps).map { step -> Double in
+            let r = Double(step) / Double(steps - 1)
+            for (low, high) in zip(stops, stops.dropFirst()) where r <= high.location {
+                let t = (r - low.location) / max(high.location - low.location, .ulpOfOne)
+                return (low.alpha + (high.alpha - low.alpha) * t) * 255
+            }
+            return stops.last!.alpha * 255
+        }
+        let (red, green, blue) = (rgb[0], rgb[1], rgb[2])
+        var pixels = [UInt8](repeating: 0, count: size * size * 4)
+        // xorshift: fast, and any noise will do.
+        var seed: UInt32 = 0x9E37_79B9
+        pixels.withUnsafeMutableBufferPointer { buffer in
+            let out = buffer.baseAddress!
+            profile.withUnsafeBufferPointer { profile in
+                for y in 0..<size {
+                    let dy = Double(y) + 0.5 - half
+                    let reach = (half * half - dy * dy)
+                    guard reach > 0 else { continue }
+                    // Only the pixels inside the circle.
+                    let span = reach.squareRoot()
+                    let first = max(0, Int(half - span))
+                    let last = min(size - 1, Int(half + span))
+                    for x in first...last {
+                        let dx = Double(x) + 0.5 - half
+                        let index = Int((dx * dx + dy * dy).squareRoot() * 4)
+                        guard index < steps else { continue }
+                        let a = profile[index]
+                        // Triangular noise of ±1 step, the same in every
+                        // channel so the color stays put and premultiplied.
+                        seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5
+                        let u1 = Double(seed & 0xFFFF)
+                        let u2 = Double(seed >> 16)
+                        let noise = (u1 + u2) / 65535 - 1 + 0.5
+                        let i = (y * size + x) * 4
+                        out[i] = byte(red * a + noise)
+                        out[i + 1] = byte(green * a + noise)
+                        out[i + 2] = byte(blue * a + noise)
+                        out[i + 3] = byte(a + noise)
+                    }
+                }
+            }
+        }
+        guard let provider = CGDataProvider(data: Data(pixels) as CFData) else { return nil }
+        return CGImage(
+            width: size, height: size, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: size * 4,
+            space: CGColorSpace(name: CGColorSpace.sRGB)!,
+            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+            provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent
+        )
+    }
+
+    /// Rounded down, with the half already added: the value plus noise,
+    /// clamped to a byte.
+    @inline(__always)
+    nonisolated private static func byte(_ value: Double) -> UInt8 {
+        value <= 0 ? 0 : value >= 255 ? 255 : UInt8(value)
+    }
+}
+
+/// A glow that follows its finger on a spring, so it trails a little behind
+/// a fast swipe, and stretches along its motion on a second, looser spring,
+/// so it squashes and wobbles back to round when the finger stops.
+private final class JellyGlow {
+    let layer: CALayer
+    var target: CGPoint
+    private var position: CGPoint
+    private var velocity = CGVector.zero
+    /// How far it's stretched, as a traceless symmetric tensor: (a, b) is a
+    /// stretch of length √(a²+b²) along the angle atan2(b, a) / 2. Springing
+    /// the components lets it overshoot through round into a squash.
+    private var deformation = CGVector.zero
+    private var deformationVelocity = CGVector.zero
+
+    /// Stiff and nearly critical: close behind the finger, barely overshooting.
+    private static let follow = (frequency: 38.0, damping: 0.8)
+    /// Loose and underdamped, for the wobble.
+    private static let jelly = (frequency: 16.0, damping: 0.5)
+    /// The most it stretches, on the log scale `deformation` is in.
+    private static let maxStretch = 0.28
+    /// The speed, in points per second, that gets most of the way there.
+    private static let stretchSpeed = 2200.0
+
+    init(layer: CALayer, at location: CGPoint) {
+        self.layer = layer
+        target = location
+        position = location
+    }
+
+    func step(by elapsed: CFTimeInterval) {
+        // Small steps keep the stiff spring stable through a dropped frame.
+        var remaining = min(max(elapsed, 0), 1.0 / 20)
+        while remaining > 0 {
+            let dt = min(remaining, 1.0 / 240)
+            remaining -= dt
+            integrate(dt)
+        }
+        layer.position = position
+        layer.setAffineTransform(transform)
+    }
+
+    private func integrate(_ dt: Double) {
+        velocity = Self.spring(
+            Self.follow, from: CGVector(dx: position.x, dy: position.y),
+            to: CGVector(dx: target.x, dy: target.y), velocity: velocity, dt: dt
+        )
+        position.x += velocity.dx * dt
+        position.y += velocity.dy * dt
+
+        let speed = hypot(velocity.dx, velocity.dy)
+        let stretch = Self.maxStretch * tanh(speed / Self.stretchSpeed)
+        let angle = 2 * atan2(velocity.dy, velocity.dx)
+        let goal = speed > 0 ? CGVector(dx: stretch * cos(angle), dy: stretch * sin(angle)) : .zero
+        deformationVelocity = Self.spring(
+            Self.jelly, from: deformation, to: goal, velocity: deformationVelocity, dt: dt
+        )
+        deformation.dx += deformationVelocity.dx * dt
+        deformation.dy += deformationVelocity.dy * dt
+    }
+
+    /// Semi-implicit Euler: the new velocity, to move by.
+    private static func spring(
+        _ spring: (frequency: Double, damping: Double),
+        from value: CGVector, to goal: CGVector, velocity: CGVector, dt: Double
+    ) -> CGVector {
+        let k = spring.frequency * spring.frequency
+        let c = 2 * spring.damping * spring.frequency
+        return CGVector(
+            dx: velocity.dx + (k * (goal.dx - value.dx) - c * velocity.dx) * dt,
+            dy: velocity.dy + (k * (goal.dy - value.dy) - c * velocity.dy) * dt
+        )
+    }
+
+    /// Stretched by e^s along the axis and e^-s across it, so its area holds.
+    private var transform: CGAffineTransform {
+        let s = hypot(deformation.dx, deformation.dy)
+        guard s > 0.0001 else { return .identity }
+        let axis = atan2(deformation.dy, deformation.dx) / 2
+        let (c, n) = (cos(axis), sin(axis))
+        let (along, across) = (exp(s), exp(-s))
+        let shear = c * n * (along - across)
+        return CGAffineTransform(
+            a: c * c * along + n * n * across, b: shear,
+            c: shear, d: n * n * along + c * c * across,
+            tx: 0, ty: 0
+        )
     }
 }
 
@@ -507,6 +823,11 @@ final class StreamingPointer {
     private var heldNeedsRestating = false
     private var keepAlive: Timer?
     private var stats = StreamStats()
+    /// Made before the Mac's process was ready. Written as they came, they'd
+    /// reach it in one late burst that it replays behind the finger, so they
+    /// wait, and go as one catch-up when it's ready.
+    private var heldBack: [PointerOp] = []
+    private var openedAt: CFTimeInterval = 0
 
     private let now: () -> CFTimeInterval
 
@@ -526,6 +847,33 @@ final class StreamingPointer {
         if stream == nil { startStream(via: open) }
         guard let stream else { return false }
 
+        if isReady {
+            write(ops, at: time, to: stream)
+        } else {
+            heldBack += ops
+        }
+        updateKeepAlive()
+        return true
+    }
+
+    /// Moves and scrolls in a row add up into one: they're already scaled
+    /// and accelerated, so the sum lands where the finger is.
+    static func coalesced(_ ops: [PointerOp]) -> [PointerOp] {
+        var result: [PointerOp] = []
+        for op in ops {
+            switch (result.last, op) {
+            case let (.move(ax, ay)?, .move(bx, by)):
+                result[result.count - 1] = .move(dx: ax + bx, dy: ay + by)
+            case let (.scroll(ax, ay)?, .scroll(bx, by)):
+                result[result.count - 1] = .scroll(dx: ax + bx, dy: ay + by)
+            default:
+                result.append(op)
+            }
+        }
+        return result
+    }
+
+    private func write(_ ops: [PointerOp], at time: CFTimeInterval, to stream: PointerStreaming) {
         var text = ""
         if heldNeedsRestating {
             text += PointerStreamScript.line(for: held ? .press : .release, at: time)
@@ -538,8 +886,6 @@ final class StreamingPointer {
         }
         stream.write(text)
         stats.noteSamples(ops.count, at: now())
-        updateKeepAlive()
-        return true
     }
 
     /// The Mac's process sees its input end and exits, letting go of a
@@ -551,6 +897,7 @@ final class StreamingPointer {
         isReady = false
         held = false
         heldNeedsRestating = false
+        heldBack = []
         updateKeepAlive()
     }
 
@@ -569,6 +916,7 @@ final class StreamingPointer {
             { deliver { $0.streamClosed() } }
         )
         isReady = false
+        openedAt = now()
     }
 
     private func received(_ line: String) {
@@ -577,6 +925,14 @@ final class StreamingPointer {
         case "r":
             isReady = true
             startFailures = 0
+            let time = now()
+            appControllerLog("🖱️ Trackpad stream ready after \(Int((time - openedAt) * 1000)) ms")
+            if let stream, !heldBack.isEmpty {
+                // Stamped now: they're due now, and their real times would
+                // read to the Mac as a network stall.
+                write(Self.coalesced(heldBack), at: time, to: stream)
+                heldBack = []
+            }
         case "e":
             guard fields.count >= 4, let id = Int(fields[1]), let delay = Int(fields[2]), let late = Int(fields[3]) else { return }
             stats.noteEcho(id, macDelay: delay, late: late, at: now())
@@ -590,6 +946,7 @@ final class StreamingPointer {
             startFailures += 1
             if startFailures >= Self.maxStartFailures {
                 gaveUp = true
+                heldBack = []
                 appControllerLog("🖱️ Trackpad stream didn't start; sending commands instead")
             }
         }
@@ -616,7 +973,7 @@ final class StreamingPointer {
     }
 
     private func keepAliveTick() {
-        guard let stream else { return }
+        guard let stream, isReady else { return }
         let time = now()
         if held { stream.write(PointerStreamScript.keepAlive(at: time)) }
         if let id = stats.echoDue(at: time) { stream.write(PointerStreamScript.echo(id)) }

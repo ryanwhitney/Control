@@ -126,6 +126,40 @@ extension LiveIntegrationTests {
         stream.write(PointerStreamScript.line(for: .move(dx: -5 * step, dy: 0), at: CACurrentMediaTime()))
         try await Task.sleep(nanoseconds: 200_000_000)
     }
+
+    /// Until the Mac's process is up, the trackpad can't move the pointer,
+    /// and it starts each time the page appears.
+    @Test func trackpadStreamStartsPromptly() async throws {
+        let env = try await LivePool.shared.env(.streaming)
+        var times: [Double] = []
+        for _ in 0..<3 {
+            let lines = LineCollector()
+            let opened = CACurrentMediaTime()
+            let ready = LockedTime()
+            let stream = try #require(env.client.openPointerStream(
+                command: PointerStreamScript.launchCommand,
+                onLine: { line in
+                    if line == "r" { ready.set(CACurrentMediaTime()) }
+                    lines.append(line)
+                },
+                onClose: {}
+            ))
+            try await lines.wait(for: "r")
+            stream.close()
+            times.append((try #require(ready.value) - opened) * 1000)
+        }
+        print("🖱️ Pointer stream ready after \(times.map { "\(Int($0)) ms" })")
+        #expect(times.allSatisfy { $0 < 1000 }, "ready after \(times) ms")
+    }
+}
+
+private final class LockedTime: @unchecked Sendable {
+    private let lock = NSLock()
+    private var time: Double?
+
+    var value: Double? { lock.lock(); defer { lock.unlock() }; return time }
+
+    func set(_ time: Double) { lock.lock(); self.time = time; lock.unlock() }
 }
 
 /// Lines from a stream's process, waited on by content.
