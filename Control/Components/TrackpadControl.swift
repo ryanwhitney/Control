@@ -12,12 +12,25 @@ struct TrackpadControl: View {
     var isVisible = true
     @EnvironmentObject var controller: AppController
     @State private var pointer = RemotePointer()
+    @State private var stream = StreamingPointer()
     @State private var isTouching = false
     @State private var readoutRefresh: Task<Void, Never>?
 
-    private static let cornerRadius: CGFloat = 28
+    private static let cornerRadius: CGFloat = 32
 
     var body: some View {
+        sized
+            // Up before the first touch, so it isn't spent starting the
+            // Mac's process; gone when the page is, so nothing runs there.
+            .onAppear { if isVisible { stream.prepare(via: openStream) } }
+            .onChange(of: isVisible) { _, visible in
+                if visible { stream.prepare(via: openStream) } else { stream.close() }
+            }
+            .onDisappear { stream.close() }
+    }
+
+    @ViewBuilder
+    private var sized: some View {
         if isCompact {
             GeometryReader { proxy in
                 let size = Self.compactSize(in: proxy.size)
@@ -38,7 +51,7 @@ struct TrackpadControl: View {
                     .fill(.tint.opacity(isTouching ? 0.16 : 0.08))
                     .overlay {
                         RoundedRectangle(cornerRadius: Self.cornerRadius, style: .continuous)
-                            .strokeBorder(.tint.opacity(0.25), lineWidth: 1)
+                            .strokeBorder(.tint.opacity(0.05), lineWidth: 1)
                     }
             }
             .clipShape(RoundedRectangle(cornerRadius: Self.cornerRadius, style: .continuous))
@@ -49,17 +62,28 @@ struct TrackpadControl: View {
             // VoiceOver passes touches straight through, so the surface works
             // as it does without it; the actions cover clicking without looking.
             .accessibilityAddTraits(.allowsDirectInteraction)
-            .accessibilityAction(named: "Click") { send([.click(.left, count: 1)]) }
-            .accessibilityAction(named: "Double Click") { send([.click(.left, count: 2)]) }
-            .accessibilityAction(named: "Right Click") { send([.click(.right, count: 1)]) }
+            .accessibilityAction(named: "Click") { send([.click(.left, count: 1)], at: CACurrentMediaTime()) }
+            .accessibilityAction(named: "Double Click") { send([.click(.left, count: 2)], at: CACurrentMediaTime()) }
+            .accessibilityAction(named: "Right Click") { send([.click(.right, count: 1)], at: CACurrentMediaTime()) }
     }
 
-    private func send(_ ops: [PointerOp]) {
+    /// Streamed where the transport can hold the Mac's replay process open
+    /// (Fast); otherwise, or if it won't start, as commands (`RemotePointer`).
+    private func send(_ ops: [PointerOp], at time: CFTimeInterval) {
         let controller = controller
-        pointer.send(ops, keepsState: controller.keepsJavaScriptState) { script, done in
-            controller.submitPointerScript(script, completion: done)
+        if !stream.send(ops, at: time, via: openStream) {
+            pointer.send(ops, keepsState: controller.keepsJavaScriptState) { script, done in
+                controller.submitPointerScript(script, completion: done)
+            }
         }
         if ops.contains(where: \.isClick) { refreshReadoutSoon() }
+    }
+
+    private var openStream: StreamingPointer.Open {
+        let controller = controller
+        return { command, onLine, onClose in
+            controller.openPointerStream(command: command, onLine: onLine, onClose: onClose)
+        }
     }
 
     /// A click can bring another app forward, and the readout names the
@@ -96,7 +120,7 @@ struct TrackpadControl: View {
 /// at once, nor keep the pager from taking a horizontal drag.
 private struct TrackpadSurface: UIViewRepresentable {
     let isEnabled: Bool
-    let onOps: ([PointerOp]) -> Void
+    let onOps: ([PointerOp], CFTimeInterval) -> Void
     let onTouchingChanged: (Bool) -> Void
 
     func makeUIView(context: Context) -> TrackpadTouchView {
@@ -122,7 +146,8 @@ private struct TrackpadSurface: UIViewRepresentable {
 }
 
 final class TrackpadTouchView: UIView {
-    var onOps: ([PointerOp]) -> Void = { _ in }
+    /// With the time they happened, on the touch clock (`CACurrentMediaTime`).
+    var onOps: ([PointerOp], CFTimeInterval) -> Void = { _, _ in }
     var onTouchingChanged: (Bool) -> Void = { _ in }
 
     private var gestures = TrackpadGestures()
@@ -195,7 +220,7 @@ final class TrackpadTouchView: UIView {
         let wasTouching = gestures.isTouching
         activeTouches.removeAll()
         stopCoasting()
-        emit(gestures.cancel())
+        emit(gestures.cancel(), at: CACurrentMediaTime())
         if wasTouching { onTouchingChanged(false) }
     }
 
@@ -203,19 +228,19 @@ final class TrackpadTouchView: UIView {
         let wasTouching = gestures.isTouching
         let time = event?.timestamp ?? CACurrentMediaTime()
         let points = activeTouches.map { $0.location(in: self) }
-        emit(gestures.update(touches: points, at: time))
+        emit(gestures.update(touches: points, at: time), at: time)
         if gestures.isTouching != wasTouching { onTouchingChanged(gestures.isTouching) }
         if gestures.coastVelocity != nil { startCoasting() }
     }
 
-    private func emit(_ ops: [PointerOp]) {
+    private func emit(_ ops: [PointerOp], at time: CFTimeInterval) {
         guard !ops.isEmpty else { return }
         if ops.contains(.press) {
             dragFeedback.impactOccurred()
         } else if ops.contains(where: \.isClick) {
             clickFeedback.impactOccurred()
         }
-        onOps(ops)
+        onOps(ops, time)
     }
 
     private func startCoasting() {
@@ -231,7 +256,7 @@ final class TrackpadTouchView: UIView {
     }
 
     @objc private func coastStep(_ link: CADisplayLink) {
-        emit(gestures.coast(at: link.timestamp))
+        emit(gestures.coast(at: link.timestamp), at: link.timestamp)
         if gestures.coastVelocity == nil { stopCoasting() }
     }
 }
@@ -450,6 +475,202 @@ private struct RoundTripStats {
         samples.removeAll()
         sends = 0
         maxInFlight = 0
+        windowStart = time
+    }
+}
+
+/// Streams pointer operations to the Mac's replay process (see
+/// `PointerStreamScript`) as timestamped lines, never waiting on a reply: the
+/// Mac paces them, so the phone only has to say what happened and when.
+@MainActor
+final class StreamingPointer {
+    typealias Open = (
+        _ command: String,
+        _ onLine: @escaping @Sendable (String) -> Void,
+        _ onClose: @escaping @Sendable () -> Void
+    ) -> PointerStreaming?
+
+    /// A stream that closes before saying it's ready, twice running, means
+    /// this Mac can't run it; the queued path takes over until the page goes.
+    private static let maxStartFailures = 2
+    /// Well inside the Mac's 1.5 s release-after-silence.
+    private static let keepAliveInterval: TimeInterval = 0.3
+
+    private var stream: PointerStreaming?
+    /// Bumped per stream, so a late close from an old one can't touch the next.
+    private var generation = 0
+    private var isReady = false
+    private var startFailures = 0
+    private var gaveUp = false
+    /// The button as last sent, so a stream replaced mid-drag can be told.
+    private var held = false
+    private var heldNeedsRestating = false
+    private var keepAlive: Timer?
+    private var stats = StreamStats()
+
+    private let now: () -> CFTimeInterval
+
+    init(now: @escaping () -> CFTimeInterval = CACurrentMediaTime) {
+        self.now = now
+    }
+
+    /// Opens the stream ahead of use, if it isn't open.
+    func prepare(via open: Open) {
+        guard !gaveUp, stream == nil else { return }
+        startStream(via: open)
+    }
+
+    /// False when there's no stream to send on, so the caller sends another way.
+    func send(_ ops: [PointerOp], at time: CFTimeInterval, via open: Open) -> Bool {
+        guard !gaveUp else { return false }
+        if stream == nil { startStream(via: open) }
+        guard let stream else { return false }
+
+        var text = ""
+        if heldNeedsRestating {
+            text += PointerStreamScript.line(for: held ? .press : .release, at: time)
+            heldNeedsRestating = false
+        }
+        for op in ops {
+            if op == .press { held = true }
+            if op == .release { held = false }
+            text += PointerStreamScript.line(for: op, at: time)
+        }
+        stream.write(text)
+        stats.noteSamples(ops.count, at: now())
+        updateKeepAlive()
+        return true
+    }
+
+    /// The Mac's process sees its input end and exits, letting go of a
+    /// held button on its way out.
+    func close() {
+        generation += 1
+        stream?.close()
+        stream = nil
+        isReady = false
+        held = false
+        heldNeedsRestating = false
+        updateKeepAlive()
+    }
+
+    private func startStream(via open: Open) {
+        generation += 1
+        let generation = generation
+        let deliver: @Sendable (@escaping @MainActor (StreamingPointer) -> Void) -> Void = { [weak self] work in
+            Task { @MainActor in
+                guard let self, self.generation == generation else { return }
+                work(self)
+            }
+        }
+        stream = open(
+            PointerStreamScript.launchCommand,
+            { line in deliver { $0.received(line) } },
+            { deliver { $0.streamClosed() } }
+        )
+        isReady = false
+    }
+
+    private func received(_ line: String) {
+        let fields = line.split(separator: " ")
+        switch fields.first {
+        case "r":
+            isReady = true
+            startFailures = 0
+        case "e":
+            guard fields.count >= 4, let id = Int(fields[1]), let delay = Int(fields[2]), let late = Int(fields[3]) else { return }
+            stats.noteEcho(id, macDelay: delay, late: late, at: now())
+        default:
+            appControllerLog("🖱️ Trackpad stream: \(line)")
+        }
+    }
+
+    private func streamClosed() {
+        if !isReady {
+            startFailures += 1
+            if startFailures >= Self.maxStartFailures {
+                gaveUp = true
+                appControllerLog("🖱️ Trackpad stream didn't start; sending commands instead")
+            }
+        }
+        stream = nil
+        isReady = false
+        // The Mac let go when its input ended. If a drag is still on, the
+        // next stream hears the button first.
+        if held { heldNeedsRestating = true }
+        updateKeepAlive()
+    }
+
+    /// Runs while a stream is open: keep-alives while the button is held,
+    /// and an echo a second while in use, for the debug log's numbers.
+    private func updateKeepAlive() {
+        guard stream != nil else {
+            keepAlive?.invalidate()
+            keepAlive = nil
+            return
+        }
+        guard keepAlive == nil else { return }
+        keepAlive = Timer.scheduledTimer(withTimeInterval: Self.keepAliveInterval, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.keepAliveTick() }
+        }
+    }
+
+    private func keepAliveTick() {
+        guard let stream else { return }
+        let time = now()
+        if held { stream.write(PointerStreamScript.keepAlive(at: time)) }
+        if let id = stats.echoDue(at: time) { stream.write(PointerStreamScript.echo(id)) }
+    }
+}
+
+/// Round trips and the Mac's jitter buffer, summarised in the debug log every
+/// few seconds of use: whether the stream is keeping up, and how much of the
+/// network's unevenness the Mac is absorbing.
+private struct StreamStats {
+    private static let window: CFTimeInterval = 5
+    private static let echoInterval: CFTimeInterval = 1
+
+    private var samples = 0
+    private var windowStart: CFTimeInterval?
+    private var lastSample: CFTimeInterval = -.infinity
+    private var lastEcho: CFTimeInterval = -.infinity
+    private var nextEchoID = 0
+    private var echoesOut: [Int: CFTimeInterval] = [:]
+    private var roundTrips: [CFTimeInterval] = []
+    private var macDelay = 0
+    private var late = 0
+
+    mutating func noteSamples(_ count: Int, at time: CFTimeInterval) {
+        if time - lastSample > Self.window { reset(at: time) }
+        samples += count
+        lastSample = time
+    }
+
+    /// An echo id to send, when the stream has been in use since the last.
+    mutating func echoDue(at time: CFTimeInterval) -> Int? {
+        guard time - lastSample < Self.echoInterval, time - lastEcho >= Self.echoInterval else { return nil }
+        lastEcho = time
+        nextEchoID += 1
+        echoesOut[nextEchoID] = time
+        return nextEchoID
+    }
+
+    mutating func noteEcho(_ id: Int, macDelay: Int, late: Int, at time: CFTimeInterval) {
+        guard let sent = echoesOut.removeValue(forKey: id) else { return }
+        roundTrips.append(time - sent)
+        self.macDelay = macDelay
+        self.late = late
+        guard let start = windowStart, time - start >= Self.window else { return }
+        let sorted = roundTrips.sorted()
+        func ms(_ q: Double) -> Int { Int((sorted[min(sorted.count - 1, Int(Double(sorted.count) * q))] * 1000).rounded()) }
+        let rate = Double(samples) / (time - start)
+        appControllerLog("🖱️ Trackpad stream: \(Int(rate.rounded())) samples/s · round trip median \(ms(0.5)) ms, max \(ms(1)) ms · Mac buffer \(macDelay) ms · \(late) late so far")
+        reset(at: time)
+    }
+
+    private mutating func reset(at time: CFTimeInterval) {
+        samples = 0
+        roundTrips.removeAll()
         windowStart = time
     }
 }

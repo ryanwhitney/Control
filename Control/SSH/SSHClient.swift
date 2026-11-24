@@ -144,6 +144,20 @@ class SSHClient: SSHClientProtocol, @unchecked Sendable {
 
     var keepsJavaScriptState: Bool { true }
 
+    /// Replaces the pointer's REPL channel while it's in use, so the session
+    /// count stays where it was.
+    func openPointerStream(
+        command: String,
+        onLine: @escaping @Sendable (String) -> Void,
+        onClose: @escaping @Sendable () -> Void
+    ) -> PointerStreaming? {
+        stateLock.lock()
+        let conn = connection
+        stateLock.unlock()
+        guard let conn else { return nil }
+        return PointerStreamChannel.open(on: conn, command: command, onLine: onLine, onClose: onClose)
+    }
+
     private static let pointerKey = "pointer"
 
     /// Room for `RemotePointer`'s pipeline, so its commands never wait in the

@@ -529,6 +529,14 @@ class SSHConnectionManager: ObservableObject, SSHClientProtocol {
         }
     }
 
+    nonisolated func openPointerStream(
+        command: String,
+        onLine: @escaping @Sendable (String) -> Void,
+        onClose: @escaping @Sendable () -> Void
+    ) -> PointerStreaming? {
+        client.openPointerStream(command: command, onLine: onLine, onClose: onClose)
+    }
+
     nonisolated func executeCommandIsolated(_ command: String, description: String?, completion: @escaping (Result<String, Error>) -> Void) {
         lastActivityAt = Date()
         client.executeCommandIsolated(command, description: description) { [weak self] result in

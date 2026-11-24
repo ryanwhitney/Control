@@ -247,8 +247,12 @@ actor ChannelExecutor {
         }
         guard !submissions.isEmpty else { return }
         for submission in submissions {
-            if let rejection = queueFullRejection(for: submission.command, description: submission.description) {
-                submission.complete(.failure(rejection))
+            // A whole burst lands at once, before any of it starts; the ones
+            // about to take a free slot aren't waiting.
+            let waiting = workQueue.count - max(0, maxInFlight - inFlight)
+            if waiting >= maxQueuedCommands {
+                sshLog("☄︎ [E\(executorId):\(channelKey)] ⚠️ Queue full – rejecting cmd \(submission.description ?? String(submission.command.prefix(30)))")
+                submission.complete(.failure(SSHError.channelError("Executor queue full")))
                 continue
             }
             let (payload, sentinel) = makePayload(command: submission.command, description: submission.description)

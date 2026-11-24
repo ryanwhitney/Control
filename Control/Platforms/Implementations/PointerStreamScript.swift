@@ -1,0 +1,188 @@
+import Foundation
+
+/// The Mac side of the streaming trackpad: one JavaScript process that reads
+/// timestamped pointer samples from stdin and replays them on a 120 Hz clock
+/// of its own, through a small jitter buffer. Wi-Fi delivers samples unevenly
+/// (bunched, with occasional stalls); posting each one on arrival moves the
+/// pointer unevenly with them. Here they play at the spacing they were made
+/// at, a few milliseconds later.
+///
+/// Nothing is installed: the program travels inside the exec command each
+/// time (base64, decoded in memory into `osascript -e`), and exits when the
+/// channel closes. It posts through `PointerScript`'s `TP` functions.
+///
+/// Measured against simulated jitter on macOS 26, a steady swipe's speed
+/// varied 5–8× less than with samples applied as they arrive.
+///
+/// The phone sends one line per event, its time first, in milliseconds on
+/// the phone's own clock:
+///
+///     m <t> <dx> <dy>   move          s <t> <dx> <dy>   scroll
+///     c <t> <b> <n>     click         d <t> / u <t>     button down / up
+///     k <t>             keep-alive    e <id>            echo request
+///
+/// and hears back `r` once ready, `e <id> <buffer ms> <late count>` for each
+/// echo, and `! <message>` for errors.
+enum PointerStreamScript {
+    /// Constraints, each measured:
+    ///  * `ObjC.registerSubclass` hangs whenever the class has a method, so
+    ///    there's no timer target or notification observer. The loop instead
+    ///    sleeps in `poll(2)` on stdin until input arrives or the next frame is
+    ///    due, then `read(2)`s; `pollfd` is built from base64 bytes, since the
+    ///    bridge can't make a struct.
+    ///  * The activity assertion (user-initiated, latency-critical) keeps
+    ///    timer coalescing from stretching the frames. It's the variant that
+    ///    allows idle sleep: plain user-initiated holds a
+    ///    PreventUserIdleSystemSleep assertion for the process's whole life.
+    ///    The posted events count as user activity anyway, so the Mac stays
+    ///    awake while the trackpad is in use, and only then.
+    ///  * Playout time is the sample's time plus the lowest transit seen in
+    ///    the last 3 s (which absorbs the clock offset) plus a buffer that
+    ///    follows the 90th-percentile jitter, 8–60 ms: up fast, down slowly.
+    ///  * Each move is spread over the gap since the previous one, so 60 Hz
+    ///    samples still move the pointer every frame. Late ones chain behind
+    ///    whatever is playing, at 1.5× speed, instead of jumping.
+    ///  * Clicks and button changes wait for the movement before them, and
+    ///    movement after them waits for them.
+    ///  * A held button is let go after 1.5 s without input, and when stdin
+    ///    ends, so a lost phone can't leave the Mac mid-drag.
+    static let replayProgram = #"""
+    var RP = {queue: [], segments: [], held: false, lastInput: 0, transits: [], delay: 30,
+              moveEnd: -1e9, scrollEnd: -1e9, moveP: -1e9, scrollP: -1e9, sx: 0, sy: 0,
+              buffer: '', late: 0, out: $.NSFileHandle.fileHandleWithStandardOutput}
+    RP.now = function () { return $.NSProcessInfo.processInfo.systemUptime * 1000 }
+    RP.say = function (s) { RP.out.writeData($(s + '\n').dataUsingEncoding($.NSUTF8StringEncoding)) }
+    RP.playout = function (t) {
+        var a = RP.now(), w = RP.transits
+        w.push([a, a - t])
+        while (w.length > 1 && w[0][0] < a - 3000) w.shift()
+        var lo = Infinity
+        for (var i = 0; i < w.length; i++) if (w[i][1] < lo) lo = w[i][1]
+        var spread = w.map(function (x) { return x[1] - lo }).sort(function (x, y) { return x - y })
+        var target = Math.min(Math.max(spread[Math.floor((spread.length - 1) * 0.9)] + 4, 8), 60)
+        RP.delay += (target - RP.delay) * (target > RP.delay ? 0.3 : 0.02)
+        return t + lo + RP.delay
+    }
+    RP.segment = function (kind, p, dx, dy) {
+        var n = RP.now(), m = kind == 'm', end = m ? RP.moveEnd : RP.scrollEnd
+        var gap = p - (m ? RP.moveP : RP.scrollP), s
+        if (gap > 0 && gap < 50) { s = Math.max(n, end) } else { gap = 8; s = Math.max(n, p - 8, end) }
+        var e = Math.max(p, s + gap / 1.5)
+        if (p <= n) RP.late++
+        RP.segments.push({k: kind, s: s, e: e, dx: dx, dy: dy, f: 0})
+        if (m) { RP.moveEnd = e; RP.moveP = p } else { RP.scrollEnd = e; RP.scrollP = p }
+    }
+    RP.advance = function (n) {
+        var mx = 0, my = 0, qx = 0, qy = 0
+        RP.segments = RP.segments.filter(function (g) {
+            var f = g.e <= g.s ? 1 : Math.min(Math.max((n - g.s) / (g.e - g.s), 0), 1), d = f - g.f
+            if (d > 0) {
+                if (g.k == 'm') { mx += g.dx * d; my += g.dy * d } else { qx += g.dx * d; qy += g.dy * d }
+                g.f = f
+            }
+            return f < 1
+        })
+        if (mx || my) TP.m(mx, my, RP.held ? 1 : 0)
+        if (qx || qy) {
+            RP.sx += qx; RP.sy += qy
+            var ix = Math.trunc(RP.sx), iy = Math.trunc(RP.sy)
+            RP.sx -= ix; RP.sy -= iy
+            if (ix || iy) TP.s(ix, iy)
+        }
+    }
+    RP.act = function (v) {
+        if (v.k == 'c') TP.c(v.b, v.n)
+        else if (v.k == 'd') { RP.held = true; TP.b(1) }
+        else if (v.k == 'u') { RP.held = false; TP.b(0) }
+    }
+    RP.tick = function () {
+        var n = RP.now()
+        while (RP.queue.length && RP.queue[0].at <= n) { var v = RP.queue.shift(); RP.advance(v.at); RP.act(v) }
+        RP.advance(n)
+        if (RP.held && n - RP.lastInput > 1500) { RP.held = false; TP.b(0) }
+    }
+    RP.line = function (l) {
+        var f = l.split(' '), k = f[0]
+        RP.lastInput = RP.now()
+        if (k == 'e') { RP.say('e ' + f[1] + ' ' + Math.round(RP.delay) + ' ' + RP.late); return }
+        if (k == 'k') return
+        var p = RP.playout(parseFloat(f[1]))
+        if (k == 'm' || k == 's') { RP.segment(k, p, parseFloat(f[2]), parseFloat(f[3])); return }
+        p = Math.max(p, RP.moveEnd, RP.scrollEnd)
+        RP.moveEnd = RP.scrollEnd = p
+        RP.queue.push({k: k, at: p, b: parseInt(f[2] || '0'), n: parseInt(f[3] || '1')})
+    }
+    RP.data = function (d) {
+        RP.buffer += $.NSString.alloc.initWithDataEncoding(d, $.NSUTF8StringEncoding).js
+        var lines = RP.buffer.split('\n')
+        RP.buffer = lines.pop()
+        lines.forEach(function (l) { if (l.length) RP.line(l) })
+    }
+    RP.start = function () {
+        ObjC.bindFunction('poll', ['int', ['void *', 'unsigned int', 'int']])
+        ObjC.bindFunction('read', ['long', ['int', 'void *', 'unsigned long']])
+        RP.activity = $.NSProcessInfo.processInfo.beginActivityWithOptionsReason(0xFF00EFFFFF, 'Trackpad')
+        // struct pollfd { fd 0, events POLLIN, revents 0 }
+        var fds = $.NSMutableData.dataWithData($.NSData.alloc.initWithBase64EncodedStringOptions('AAAAAAEAAAA=', 0))
+        var buf = $.NSMutableData.dataWithLength(65536), frame = 1000 / 120, next = RP.now()
+        RP.say('r')
+        while (true) {
+            var n = RP.now(), busy = RP.segments.length || RP.queue.length
+            var wait = busy ? Math.max(0, Math.floor(next - n)) : RP.held ? 250 : 1000
+            if ($.poll(fds.mutableBytes, 1, wait) > 0) {
+                var k = $.read(0, buf.mutableBytes, 65536)
+                if (k <= 0) { if (RP.held) TP.b(0); return }
+                try { RP.data(buf.subdataWithRange($.NSMakeRange(0, k))) } catch (e) { RP.say('! ' + e) }
+                if (!busy) next = RP.now()
+            }
+            n = RP.now()
+            if (n >= next || !busy) {
+                try { RP.tick() } catch (e) { RP.say('! ' + e) }
+                next += frame
+                if (next < n) next = n + frame
+            }
+        }
+    }
+    """#
+
+    /// `TP` and the replay loop, then the loop itself.
+    static var program: String {
+        (PointerScript.setupStatements + [replayProgram, "RP.start()"]).joined(separator: "\n")
+    }
+
+    /// For an exec request, which sshd runs through the login shell: re-exec'd
+    /// under bash as the interactive channels are (an exotic login shell
+    /// mis-parses the rest), with the program as base64 so no quoting can
+    /// break it, decoded in memory.
+    static var launchCommand: String {
+        let encoded = Data(program.utf8).base64EncodedString()
+        let inner = "exec /usr/bin/osascript -l JavaScript -e \"$(echo \(encoded) | /usr/bin/base64 -D)\""
+        return "exec /bin/bash -c '\(inner)'"
+    }
+
+    // MARK: - Phone to Mac
+
+    static func line(for op: PointerOp, at time: CFTimeInterval) -> String {
+        let t = milliseconds(time)
+        switch op {
+        case .move(let dx, let dy): return "m \(t) \(number(dx)) \(number(dy))\n"
+        case .scroll(let dx, let dy): return "s \(t) \(number(dx)) \(number(dy))\n"
+        case .click(let button, let count): return "c \(t) \(button == .right ? 1 : 0) \(max(1, count))\n"
+        case .press: return "d \(t)\n"
+        case .release: return "u \(t)\n"
+        }
+    }
+
+    static func keepAlive(at time: CFTimeInterval) -> String { "k \(milliseconds(time))\n" }
+
+    static func echo(_ id: Int) -> String { "e \(id)\n" }
+
+    private static func milliseconds(_ time: CFTimeInterval) -> String {
+        String(format: "%.1f", time * 1000)
+    }
+
+    /// Always a period, whatever the phone's locale.
+    private static func number(_ value: Double) -> String {
+        String(format: "%.2f", value)
+    }
+}

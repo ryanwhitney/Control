@@ -432,6 +432,16 @@ class AppController: ObservableObject {
     /// `SSHClientProtocol.keepsJavaScriptState`.
     var keepsJavaScriptState: Bool { sshClient.keepsJavaScriptState }
 
+    /// The trackpad's replay stream, where the transport can hold one open.
+    func openPointerStream(
+        command: String,
+        onLine: @escaping @Sendable (String) -> Void,
+        onClose: @escaping @Sendable () -> Void
+    ) -> PointerStreaming? {
+        guard isActive else { return nil }
+        return sshClient.openPointerStream(command: command, onLine: onLine, onClose: onClose)
+    }
+
     /// Hands one trackpad command to the transport before returning, so
     /// commands keep the order they were made in; the reply arrives later, on
     /// the main actor. Not logged per call: the pointer sends dozens a second,

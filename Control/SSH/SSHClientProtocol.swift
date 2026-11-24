@@ -30,6 +30,15 @@ protocol SSHClientProtocol {
     /// False when each call gets its own interpreter: they run concurrently
     /// and can finish in any order.
     var keepsJavaScriptState: Bool { get }
+
+    /// Starts `command` as a long-running process on its own channel, for the
+    /// trackpad's replay stream. Nil when the transport can't hold one open,
+    /// and the trackpad falls back to `executeJavaScript`.
+    func openPointerStream(
+        command: String,
+        onLine: @escaping @Sendable (String) -> Void,
+        onClose: @escaping @Sendable () -> Void
+    ) -> PointerStreaming?
 }
 
 // Default implementation for optional description parameter
@@ -56,4 +65,14 @@ extension SSHClientProtocol {
     }
 
     var keepsJavaScriptState: Bool { false }
+
+    /// Compatibility opens a fresh channel per command by design, so it has no
+    /// stream to offer.
+    func openPointerStream(
+        command: String,
+        onLine: @escaping @Sendable (String) -> Void,
+        onClose: @escaping @Sendable () -> Void
+    ) -> PointerStreaming? {
+        nil
+    }
 }

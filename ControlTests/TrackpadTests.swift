@@ -440,3 +440,137 @@ private extension CGPoint {
         CGPoint(x: x + dx, y: y + dy)
     }
 }
+
+@MainActor
+struct StreamingPointerTests {
+    final class FakeStream: PointerStreaming {
+        var written = ""
+        var closed = false
+        func write(_ text: String) { written += text }
+        func close() { closed = true }
+    }
+
+    /// Hands out fake streams and keeps their callbacks, so a test can play
+    /// the Mac's side.
+    final class Opener {
+        var streams: [FakeStream] = []
+        var lineHandlers: [@Sendable (String) -> Void] = []
+        var closeHandlers: [@Sendable () -> Void] = []
+        var available = true
+
+        var open: StreamingPointer.Open {
+            { [self] command, onLine, onClose in
+                guard available else { return nil }
+                #expect(command == PointerStreamScript.launchCommand)
+                let stream = FakeStream()
+                streams.append(stream)
+                lineHandlers.append(onLine)
+                closeHandlers.append(onClose)
+                return stream
+            }
+        }
+    }
+
+    private func settle() async {
+        for _ in 0..<20 { await Task.yield() }
+    }
+
+    @Test func withoutAStreamTheCallerSendsAnotherWay() {
+        let opener = Opener()
+        opener.available = false
+        let pointer = StreamingPointer()
+        #expect(!pointer.send([.click(.left, count: 1)], at: 1, via: opener.open))
+    }
+
+    @Test func opsGoAsTimestampedLinesInOrder() throws {
+        let opener = Opener()
+        let pointer = StreamingPointer()
+        #expect(pointer.send([.move(dx: 1.5, dy: -2), .click(.right, count: 1)], at: 2.5, via: opener.open))
+        #expect(pointer.send([.press, .scroll(dx: 0, dy: 3), .release], at: 2.6, via: opener.open))
+        let stream = try #require(opener.streams.first)
+        #expect(opener.streams.count == 1)
+        #expect(stream.written == "m 2500.0 1.50 -2.00\nc 2500.0 1 1\nd 2600.0\ns 2600.0 0.00 3.00\nu 2600.0\n")
+    }
+
+    @Test func aStreamReplacedMidDragHearsTheButtonFirst() async throws {
+        let opener = Opener()
+        let pointer = StreamingPointer()
+        _ = pointer.send([.press], at: 1, via: opener.open)
+        opener.lineHandlers[0]("r")
+        await settle()
+        opener.closeHandlers[0]()
+        await settle()
+        _ = pointer.send([.move(dx: 2, dy: 0)], at: 2, via: opener.open)
+        let replacement = try #require(opener.streams.last)
+        #expect(opener.streams.count == 2)
+        #expect(replacement.written == "d 2000.0\nm 2000.0 2.00 0.00\n")
+    }
+
+    @Test func twoFailedStartsHandOverToCommands() async {
+        let opener = Opener()
+        let pointer = StreamingPointer()
+        for attempt in 0..<2 {
+            #expect(pointer.send([.click(.left, count: 1)], at: 1, via: opener.open))
+            opener.closeHandlers[attempt]()
+            await settle()
+        }
+        #expect(!pointer.send([.click(.left, count: 1)], at: 1, via: opener.open))
+        #expect(opener.streams.count == 2)
+    }
+
+    @Test func aStreamThatStartedDoesNotCountAsAFailure() async {
+        let opener = Opener()
+        let pointer = StreamingPointer()
+        for attempt in 0..<3 {
+            _ = pointer.send([.click(.left, count: 1)], at: 1, via: opener.open)
+            opener.lineHandlers[attempt]("r")
+            await settle()
+            opener.closeHandlers[attempt]()
+            await settle()
+        }
+        #expect(pointer.send([.click(.left, count: 1)], at: 1, via: opener.open))
+    }
+
+    @Test func aLateCloseFromAnOldStreamIsIgnored() async throws {
+        let opener = Opener()
+        let pointer = StreamingPointer()
+        pointer.prepare(via: opener.open)
+        pointer.close()
+        pointer.prepare(via: opener.open)
+        #expect(opener.streams[0].closed)
+        opener.closeHandlers[0]()
+        await settle()
+        _ = pointer.send([.click(.left, count: 1)], at: 1, via: opener.open)
+        #expect(opener.streams.count == 2, "the open stream is still the second")
+        #expect(try #require(opener.streams.last).written == "c 1000.0 0 1\n")
+    }
+
+    @Test func leavingThePageClosesTheStream() {
+        let opener = Opener()
+        let pointer = StreamingPointer()
+        pointer.prepare(via: opener.open)
+        pointer.close()
+        #expect(opener.streams.first?.closed == true)
+    }
+}
+
+struct PointerStreamScriptTests {
+    @Test func theLaunchCommandCarriesTheProgramIntact() throws {
+        let command = PointerStreamScript.launchCommand
+        #expect(command.hasPrefix("exec /bin/bash -c '"))
+        #expect(command.hasSuffix("'"))
+        let inner = command.dropFirst("exec /bin/bash -c '".count).dropLast()
+        #expect(!inner.contains("'"), "a quote would end the outer shell's literal")
+        let encoded = try #require(inner.split(separator: " ").first { $0.count > 100 })
+        let decoded = try #require(Data(base64Encoded: String(encoded)).flatMap { String(data: $0, encoding: .utf8) })
+        #expect(decoded == PointerStreamScript.program)
+        #expect(decoded.hasSuffix("RP.start()"))
+    }
+
+    @Test func linesUseMillisecondsAndPeriods() {
+        #expect(PointerStreamScript.line(for: .move(dx: 0.25, dy: -1), at: 12.3456) == "m 12345.6 0.25 -1.00\n")
+        #expect(PointerStreamScript.line(for: .click(.left, count: 3), at: 1) == "c 1000.0 0 3\n")
+        #expect(PointerStreamScript.keepAlive(at: 1) == "k 1000.0\n")
+        #expect(PointerStreamScript.echo(7) == "e 7\n")
+    }
+}
