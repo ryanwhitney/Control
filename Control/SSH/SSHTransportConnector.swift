@@ -55,19 +55,23 @@ enum SSHTransportConnector {
             .channelOption(ChannelOptions.socket(IPPROTO_TCP, TCP_NODELAY), value: 1)
             .channelOption(ChannelOptions.connectTimeout, value: .seconds(4)) // shorter than the 5 s watchdog
             .channelInitializer { channel in
-                channel.pipeline.addHandler(NIOSSHHandler(
-                    role: .client(.init(
-                        userAuthDelegate: authDelegate,
-                        serverAuthDelegate: AcceptAllHostKeysDelegate()
-                    )),
-                    allocator: channel.allocator,
-                    inboundChildChannelInitializer: { childChannel, channelType in
-                        guard channelType == .session else {
-                            return childChannel.eventLoop.makeFailedFuture(SSHError.invalidChannelType)
+                // The handler isn't Sendable, so it's added in place on the
+                // channel's own loop, where the initializer already runs.
+                channel.eventLoop.makeCompletedFuture {
+                    try channel.pipeline.syncOperations.addHandler(NIOSSHHandler(
+                        role: .client(.init(
+                            userAuthDelegate: authDelegate,
+                            serverAuthDelegate: AcceptAllHostKeysDelegate()
+                        )),
+                        allocator: channel.allocator,
+                        inboundChildChannelInitializer: { childChannel, channelType in
+                            guard channelType == .session else {
+                                return childChannel.eventLoop.makeFailedFuture(SSHError.invalidChannelType)
+                            }
+                            return childChannel.pipeline.addHandlers(makeChildHandlers())
                         }
-                        return childChannel.pipeline.addHandlers(makeChildHandlers())
-                    }
-                ))
+                    ))
+                }
             }
 
         bootstrap.connect(host: host, port: 22).whenComplete { result in

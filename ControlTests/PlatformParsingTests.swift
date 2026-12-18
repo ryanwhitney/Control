@@ -57,9 +57,16 @@ struct PlatformParsingTests {
     /// The status read only needs Automation; the pad also needs assistive
     /// access, so the script reports that itself rather than letting a healthy
     /// readout contradict a refused key press.
-    @Test func keyboardStatusGuardsOnAssistiveAccess() {
+    ///
+    /// The setup check asks with the prompting call, since `UI elements enabled`
+    /// never puts sshd-keygen-wrapper in the Accessibility list. It has to sit
+    /// above the tell: inside it, System Events would be the one asking.
+    @Test func keyboardStatusGuardsOnAssistiveAccess() throws {
         let script = KeyboardApp().fetchState()
-        #expect(script.contains("UI elements enabled"))
+        let prompt = try #require(script.range(of: "AXIsProcessTrustedWithOptions($({AXTrustedCheckOptionPrompt:true}))"))
+        let tell = try #require(script.range(of: "tell application \"System Events\""))
+        #expect(prompt.lowerBound < tell.lowerBound)
+        #expect(!script.contains("UI elements enabled"))
         #expect(script.contains(ScriptTokens.accessibilityRequired))
     }
 
