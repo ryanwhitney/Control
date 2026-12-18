@@ -39,9 +39,9 @@ struct HostKeyIssue: Identifiable, Equatable {
 
     var alertMessage: String {
         guard let date = earlierIdentityReplacedAt else {
-            return "A different computer answered, so Control didn’t sign in. Your password was not sent."
+            return "Control doesn’t recognize the Mac that answered, so it didn’t sign in."
         }
-        return "On \(Self.dayText(date)) you trusted a new identity for this Mac. Unless you switched startup disks or restored it since, what you trusted then was not your Mac. Change your Mac’s login password."
+        return "On \(Self.dayText(date)) you trusted this Mac after its identity changed. Now it matches its old identity. If you didn’t restore it or switch startup disks, what you trusted wasn’t your Mac. You should change your Mac’s password."
     }
 
     /// "December 3", with the year only when it isn't this one.

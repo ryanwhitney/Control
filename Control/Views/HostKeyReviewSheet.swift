@@ -2,7 +2,7 @@ import SwiftUI
 import UIKit
 import MultiBlur
 
-/// What's behind the host key warning's More Options: why Control didn't
+/// What's behind the host key warning's Learn More: why Control didn't
 /// connect, and the one way through for someone whose Mac really did change.
 ///
 /// Leaving is the prominent action on every page. Accepting the new identity
@@ -71,22 +71,22 @@ private struct DifferentComputerPage: View {
     var body: some View {
         HostKeyPage(
             isRoot: true,
-            title: "A different computer answered",
+            title: "Control doesn’t recognize this Mac",
             subtitle: "Control checks each Mac’s identity before signing in. This one didn’t match \(issue.computer.name), so nothing was sent."
         ) {
             HostKeyPanel {
                 PanelEntry(
-                    heading: "Away from home?",
+                    heading: "Away from your Mac?",
                     detail: "Another device may be answering in your Mac’s place. Try again when you’re on the same network as your Mac."
                 )
                 Divider()
                 PanelEntry(
-                    heading: "At home?",
+                    heading: "On the same network as your Mac?",
                     detail: "Your Mac’s address may have changed. Look for it under On Your Network and connect there."
                 )
             }
             NavigationLink(value: HostKeyReviewSheet.Page.trust) {
-                PanelRowLabel(title: "I erased or replaced this Mac")
+                PanelRowLabel(title: "I Erased or Replaced This Mac")
             }
             .buttonStyle(.plain)
         } actions: {
@@ -103,7 +103,7 @@ private struct TrustPage: View {
 
     var body: some View {
         HostKeyPage(
-            title: "Trust the new identity?",
+            title: "Trust this Mac?",
             subtitle: "Erasing, reinstalling, or replacing a Mac gives it a new identity. If you did one of those, this is expected."
         ) {
             HostKeyPanel {
@@ -137,17 +137,17 @@ private struct EarlierIdentityPage: View {
         HostKeyPage(
             isRoot: true,
             title: "This Mac has its old identity again",
-            subtitle: "On \(day) you trusted a new identity for \(issue.computer.name). It is now answering with the one Control knew before that."
+            subtitle: "On \(day) you trusted \(issue.computer.name) after its identity changed. Now it matches its old identity."
         ) {
             HostKeyPanel {
                 PanelEntry(
-                    heading: "Switched startup disks or restored this Mac?",
-                    detail: "Either one can bring an earlier identity back. This is expected."
+                    heading: "Restored this Mac or switched startup disks?",
+                    detail: "Either one can bring the old identity back. This is expected."
                 )
                 Divider()
                 PanelEntry(
                     heading: "Did neither?",
-                    detail: "What you trusted on \(day) was not your Mac. Change your Mac’s login password."
+                    detail: "Then what you trusted on \(day) wasn’t your Mac. You should change your Mac’s password."
                 )
             }
             CheckOnMacLink()
@@ -171,12 +171,12 @@ private struct CheckOnMacPage: View {
 
     var body: some View {
         HostKeyPage(
-            title: "Ask the Mac itself",
-            subtitle: "A connection can be faked. What \(issue.computer.name) shows on its own screen can’t be."
+            title: "Check on your Mac",
+            subtitle: "Your Mac can show you its fingerprint. Compare it with the one below."
         ) {
             if let path = key.pathOnMac {
                 MacStepsCard(displayName: issue.computer.name, command: "ssh-keygen -lf \(path)")
-                ExpectedOutputCard(displayName: issue.computer.name, key: key)
+                ExpectedOutputCard(key: key)
             } else {
                 // No known file for this key type, so no command to offer.
                 HostKeyPanel {
@@ -323,7 +323,7 @@ private struct PanelRowLabel: View {
 private struct CheckOnMacLink: View {
     var body: some View {
         NavigationLink(value: HostKeyReviewSheet.Page.checkOnMac) {
-            PanelRowLabel(title: "Check on the Mac first")
+            PanelRowLabel(title: "Check on Your Mac First")
         }
         .buttonStyle(.plain)
     }
@@ -385,19 +385,19 @@ private struct MacStepsCard: View {
         HostKeyPanel {
             PanelCaption(text: "On \(displayName)")
             NumberedStep(number: 1) {
-                Text("Open Terminal. Press Command-Space and type “Terminal”.")
+                Text("Open Terminal. To find it, press Command-Space and type “Terminal”.")
             }
             Divider()
             NumberedStep(number: 2) {
                 VStack(alignment: .leading, spacing: 8) {
                     Text("Paste this command as one line and press Return.")
                     CopyableCommand(command: command)
-                    Text("As a rule, never paste a command you don’t understand. This one reads the fingerprint and changes nothing on the Mac.")
+                    Text("Never paste a command into Terminal that you don’t understand. This one shows the fingerprint and changes nothing on the Mac.")
                         .foregroundStyle(.secondary)
                     DisclosureGroup {
                         VStack(alignment: .leading, spacing: 8) {
                             Text("The command runs ssh-keygen, part of the software every Mac uses for Remote Login.")
-                            Text("The “-lf” part asks for the fingerprint of a file, and the file is \(displayName)’s public identity key.")
+                            Text("The “-lf” part asks for the fingerprint of a file, and the file is your Mac’s public identity key.")
                             Text("You can look the command up anywhere. It’s the standard way to read an SSH fingerprint.")
                         }
                         .foregroundStyle(.secondary)
@@ -476,7 +476,6 @@ private struct CopyButton: View {
 /// What the Mac will print. The fingerprint is highlighted; the fields around
 /// it vary by Mac and take no part in the comparison, so they're dimmed.
 private struct ExpectedOutputCard: View {
-    let displayName: String
     let key: SSHHostKey
     @Environment(\.colorScheme) private var colorScheme
 
@@ -521,9 +520,9 @@ private struct ExpectedOutputCard: View {
 
     var body: some View {
         HostKeyPanel {
-            PanelCaption(text: "The Mac should print")
+            PanelCaption(text: "Terminal should show")
             CharacterWrappingText(attributedText: line, accessibilityAttributedLabel: lineAccessibility)
-            Text("**If it prints the highlighted fingerprint**, this really is \(displayName).")
+            Text("**If the highlighted fingerprint matches**, this is your Mac.")
                 .font(.callout)
             Text("**If the fingerprint is different**, whatever answered isn’t your Mac. Don’t connect.")
                 .font(.callout)

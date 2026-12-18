@@ -138,7 +138,7 @@ struct ConnectionsView: View {
             isPresented: $viewModel.showingHostKeyAlert,
             presenting: viewModel.hostKeyAlert
         ) { issue in
-            Button("More Options…") { viewModel.reviewHostKeyIssue(issue) }
+            Button("Learn More…") { viewModel.reviewHostKeyIssue(issue) }
             // A cancel, not a default action: on iOS 26 a default action is
             // filled with the app's accent asset, which isn't the theme tint.
             Button("OK", role: .cancel) { }
@@ -280,7 +280,7 @@ private struct AuthenticationSheet: View {
                 saveCredentials: $viewModel.saveCredentials,
                 note: viewModel.pendingIdentityApproval == nil
                     ? nil
-                    : "This Mac’s identity changed, so Control needs its password again.",
+                    : "Since this Mac’s identity changed, you’ll need to enter its password again.",
                 onSuccess: { _, nickname in
                     let updatedComputer = Connection(
                         id: computer.id,

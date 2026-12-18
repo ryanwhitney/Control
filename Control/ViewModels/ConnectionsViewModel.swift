@@ -31,7 +31,7 @@ class ConnectionsViewModel: ObservableObject {
     /// flag so the alert keeps its text while it animates away.
     @Published var showingHostKeyAlert = false
     @Published private(set) var hostKeyAlert: HostKeyIssue?
-    /// The sheet behind that warning's More Options.
+    /// The sheet behind that warning's Learn More.
     @Published var hostKeyReview: HostKeyIssue?
     /// A changed identity the user has accepted, not yet recorded: it is
     /// applied when they submit the password prompt that follows, so backing

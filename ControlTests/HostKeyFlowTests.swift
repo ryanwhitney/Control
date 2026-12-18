@@ -66,11 +66,11 @@ struct HostKeyFlowTests {
             await wait(for: { self.viewModel.showingHostKeyAlert }, "the host key warning")
         }
 
-        /// The alert's More Options, in the order the alert does it: the
+        /// The alert's Learn More, in the order the alert does it: the
         /// button's action, then the alert going away.
-        func chooseMoreOptions() -> HostKeyIssue? {
+        func chooseLearnMore() -> HostKeyIssue? {
             guard let issue = viewModel.hostKeyAlert else {
-                Issue.record("no warning to take More Options from")
+                Issue.record("no warning to take Learn More from")
                 return nil
             }
             viewModel.reviewHostKeyIssue(issue)
@@ -135,7 +135,7 @@ struct HostKeyFlowTests {
         rig.store.pinOnFirstUse(Self.keyA, for: rig.host)
         rig.servedKey = Self.keyB
         await rig.tapAndExpectWarning()
-        guard let issue = rig.chooseMoreOptions() else { return }
+        guard let issue = rig.chooseLearnMore() else { return }
         #expect(rig.viewModel.hostKeyReview == issue)
         #expect(rig.viewModel.selectedConnection == nil, "the attempt ended with the alert")
         rig.viewModel.declineHostKeyChange()
@@ -157,7 +157,7 @@ struct HostKeyFlowTests {
         rig.store.pinOnFirstUse(Self.keyA, for: rig.host)
         rig.servedKey = Self.keyB
         await rig.tapAndExpectWarning()
-        guard let issue = rig.chooseMoreOptions() else { return }
+        guard let issue = rig.chooseLearnMore() else { return }
 
         rig.chooseTrust(issue)
 
@@ -182,7 +182,7 @@ struct HostKeyFlowTests {
         rig.store.pinOnFirstUse(Self.keyA, for: rig.host)
         rig.servedKey = Self.keyB
         await rig.tapAndExpectWarning()
-        guard let issue = rig.chooseMoreOptions() else { return }
+        guard let issue = rig.chooseLearnMore() else { return }
         rig.chooseTrust(issue)
 
         rig.viewModel.password = "new-password"
@@ -206,7 +206,7 @@ struct HostKeyFlowTests {
         rig.store.pinOnFirstUse(Self.keyA, for: rig.host)
         rig.servedKey = Self.keyB
         await rig.tapAndExpectWarning()
-        guard let issue = rig.chooseMoreOptions() else { return }
+        guard let issue = rig.chooseLearnMore() else { return }
         rig.chooseTrust(issue)
 
         rig.signInFailure = SSHError.authenticationFailed
@@ -234,7 +234,7 @@ struct HostKeyFlowTests {
         rig.store.pinOnFirstUse(Self.keyA, for: rig.host)
         rig.servedKey = Self.keyB
         await rig.tapAndExpectWarning()
-        guard let issue = rig.chooseMoreOptions() else { return }
+        guard let issue = rig.chooseLearnMore() else { return }
         rig.chooseTrust(issue)
 
         let other = Connection(id: "other", name: "Other", host: "other-\(UUID().uuidString.prefix(8)).local", type: .manual, lastUsername: nil)
@@ -263,7 +263,7 @@ struct HostKeyFlowTests {
         #expect(issue.earlierIdentityReplacedAt == accepted)
         #expect(issue.alertTitle == "Test Mac Has Its Old Identity Again")
         #expect(issue.alertMessage.contains(HostKeyIssue.dayText(accepted)))
-        #expect(issue.alertMessage.contains("Change your Mac’s login password."))
+        #expect(issue.alertMessage.contains("You should change your Mac’s password."))
         #expect(rig.store.expectation(for: rig.host) == .pinned(Self.keyB), "still nothing changes without the user")
     }
 

@@ -104,7 +104,7 @@ enum SSHError: Error {
         case .hostKeyMismatch:
             return (
                 "Couldn’t Verify \(displayName)",
-                "A different computer answered, so Control didn’t sign in. Your password was not sent."
+                "Control doesn’t recognize the Mac that answered, so it didn’t sign in."
             )
         case .connectionFailed(_):
             return (
