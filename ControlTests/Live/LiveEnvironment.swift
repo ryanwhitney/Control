@@ -86,6 +86,8 @@ struct LiveEnvironment: @unchecked Sendable {
     /// The live connection itself. Internal (not private) so the controller
     /// tests can inject the *same* real transport into an `AppController`.
     let client: SSHClientProtocol
+    /// The host key the Mac presented when this connection opened.
+    let hostKey: SSHHostKey
 
     /// Reads creds from the environment and opens a real connection over the
     /// chosen transport. Throws if creds are absent or the connection fails.
@@ -103,8 +105,10 @@ struct LiveEnvironment: @unchecked Sendable {
         case .streaming: client = SSHClient()
         case .compatibility: client = LegacySSHClient()
         }
-        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-            client.connect(host: host, username: username, password: password) { cont.resume(with: $0) }
+        // Locals: the closure can't touch `self` before `hostKey` is set.
+        let (client, host) = (client, host)
+        hostKey = try await withCheckedThrowingContinuation { cont in
+            client.connect(host: host, username: user, password: pass, expecting: .firstUse) { cont.resume(with: $0) }
         }
     }
 

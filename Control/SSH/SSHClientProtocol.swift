@@ -1,7 +1,10 @@
 import Foundation
 
 protocol SSHClientProtocol {
-    func connect(host: String, username: String, password: String, completion: @escaping (Result<Void, Error>) -> Void)
+    /// Connects and signs in, completing with the host key the server
+    /// presented. A key that doesn't meet `expectation` fails with
+    /// `SSHError.hostKeyMismatch` before the password is offered.
+    func connect(host: String, username: String, password: String, expecting expectation: HostKeyExpectation, completion: @escaping (Result<SSHHostKey, Error>) -> Void)
     func disconnect()
     /// Execute a command on a long-lived, dedicated SSH channel identified by `channelKey`.
     /// The same channel is reused for subsequent calls with the same key.

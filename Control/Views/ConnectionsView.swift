@@ -89,6 +89,13 @@ struct ConnectionsView: View {
                 AuthenticationSheet()
                     .environmentObject(viewModel)
             }
+            .sheet(item: $viewModel.hostKeyReview, onDismiss: viewModel.hostKeyReviewDidDismiss) { issue in
+                HostKeyReviewSheet(
+                    issue: issue,
+                    onAccept: { viewModel.acceptHostKeyChange(issue) },
+                    onDecline: viewModel.declineHostKeyChange
+                )
+            }
             .alert(viewModel.connectionError?.title ?? "", isPresented: $viewModel.showingError) {
                 Button("OK", role: .cancel) { }
             } message: {
@@ -124,6 +131,23 @@ struct ConnectionsView: View {
             .themeTint(UserPreferences.shared.tintColorValue)
         }
         .environmentObject(viewModel)
+        // On the stack, not beside the error alert: two alerts on one view
+        // conflict.
+        .alert(
+            viewModel.hostKeyAlert?.alertTitle ?? "",
+            isPresented: $viewModel.showingHostKeyAlert,
+            presenting: viewModel.hostKeyAlert
+        ) { issue in
+            Button("More Options…") { viewModel.reviewHostKeyIssue(issue) }
+            // A cancel, not a default action: on iOS 26 a default action is
+            // filled with the app's accent asset, which isn't the theme tint.
+            Button("OK", role: .cancel) { }
+        } message: { issue in
+            Text(issue.alertMessage)
+        }
+        .onChange(of: viewModel.showingHostKeyAlert) { _, isShowing in
+            if !isShowing { viewModel.hostKeyAlertDidDismiss() }
+        }
         .onAppear {
             // Root views don't disappear, so these only run on app open or foreground
             SSHConnectionManager.shared.disconnect()
@@ -150,6 +174,7 @@ struct ConnectionsView: View {
                 viewModel.connectingComputer = nil
                 viewModel.selectedConnection = nil
                 viewModel.resumePendingOpen()
+                viewModel.resumePendingHostKeyIssue()
             }
         }
         .onChange(of: viewModel.showingSetupFlow) { _, newValue in
@@ -165,6 +190,7 @@ struct ConnectionsView: View {
                 }
                 viewModel.connectingComputer = nil
                 viewModel.resumePendingOpen()
+                viewModel.resumePendingHostKeyIssue()
             }
         }
         .onChange(of: viewModel.showingError) { _, newValue in
@@ -252,6 +278,9 @@ private struct AuthenticationSheet: View {
                 username: $viewModel.username,
                 password: $viewModel.password,
                 saveCredentials: $viewModel.saveCredentials,
+                note: viewModel.pendingIdentityApproval == nil
+                    ? nil
+                    : "This Mac’s identity changed, so Control needs its password again.",
                 onSuccess: { _, nickname in
                     let updatedComputer = Connection(
                         id: computer.id,

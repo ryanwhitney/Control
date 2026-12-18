@@ -8,6 +8,8 @@ class SavedConnections: ObservableObject {
     @Published private(set) var launchHost: String?
     private let saveKey = "SavedConnections"
     private let launchHostKey = "LaunchConnectionHost"
+    private let hostKeyStore: HostKeyStore
+    private let defaults: UserDefaults
     
     struct SavedConnection: Codable, Identifiable {
         let id: UUID
@@ -33,9 +35,11 @@ class SavedConnections: ObservableObject {
         }
     }
     
-    init() {
+    init(hostKeyStore: HostKeyStore = .shared, defaults: UserDefaults = .standard) {
+        self.hostKeyStore = hostKeyStore
+        self.defaults = defaults
         load()
-        launchHost = UserDefaults.standard.string(forKey: launchHostKey)
+        launchHost = defaults.string(forKey: launchHostKey)
     }
     
     func add(hostname: String, name: String? = nil, username: String? = nil, password: String? = nil, saveCredentials: Bool) {
@@ -159,6 +163,12 @@ class SavedConnections: ObservableObject {
         }
     }
     
+    /// Drops the saved password and nothing else, so the next connect asks
+    /// for it. The row and its save preference stay as they are.
+    func forgetPassword(for hostname: String) {
+        removePassword(for: hostname)
+    }
+
     private func removePassword(for hostname: String) {
         let deleteQuery: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
@@ -187,7 +197,7 @@ class SavedConnections: ObservableObject {
     }
     
     private func load() {
-        guard let data = UserDefaults.standard.data(forKey: saveKey),
+        guard let data = defaults.data(forKey: saveKey),
               let decoded = try? JSONDecoder().decode([SavedConnection].self, from: data) else {
             return
         }
@@ -196,7 +206,7 @@ class SavedConnections: ObservableObject {
     
     private func save() {
         guard let encoded = try? JSONEncoder().encode(items) else { return }
-        UserDefaults.standard.set(encoded, forKey: saveKey)
+        defaults.set(encoded, forKey: saveKey)
     }
     
     func remove(hostname: String) {
@@ -207,6 +217,7 @@ class SavedConnections: ObservableObject {
         // Remove password from keychain
         removePassword(for: hostname)
         setOpensOnLaunch(false, for: hostname)
+        hostKeyStore.forget(host: hostname)
     }
 
     func setOpensOnLaunch(_ opensOnLaunch: Bool, for hostname: String) {
@@ -217,7 +228,7 @@ class SavedConnections: ObservableObject {
         } else {
             return
         }
-        UserDefaults.standard.set(launchHost, forKey: launchHostKey)
+        defaults.set(launchHost, forKey: launchHostKey)
     }
 
     /// Set up and with a saved login: can skip the list and the login prompt.

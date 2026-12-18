@@ -188,6 +188,19 @@ class SSHConnectionManager: ObservableObject, SSHClientProtocol {
         sshClient.serializesAppCommands
     }
 
+    /// The recorded host key for each Mac. Every connect goes through
+    /// `connect(host:username:password:)`, which checks it, so no screen can
+    /// reach a Mac around it. Replaceable so tests don't touch the real one.
+    var hostKeyStore: HostKeyStore = .shared
+
+    /// Takes a host key mismatch met by a screen's own (re)connect, so the
+    /// warning is raised in one place whichever screen was showing. Returns
+    /// whether it took it; if not, the screen reports the error itself.
+    var hostKeyMismatchHandler: (@MainActor (_ host: String, _ mismatch: HostKeyMismatch) -> Bool)?
+
+    /// Replaceable so tests can drive `connect` with a fake transport.
+    var transportFactory: (ConnectionMethod) -> SSHClientProtocol = SSHConnectionManager.makeTransport
+
     /// Builds the SSH transport for the selected connection method.
     private static func makeTransport(for method: ConnectionMethod) -> SSHClientProtocol {
         switch method {
@@ -254,7 +267,13 @@ class SSHConnectionManager: ObservableObject, SSHClientProtocol {
         }
     }
     
-    func connect(host: String, username: String, password: String) async throws {
+    /// Connects and signs in, returning the Mac's host key.
+    ///
+    /// A Mac with a recorded key must present it, or this throws
+    /// `SSHError.hostKeyMismatch` before the password is offered. A Mac with
+    /// none has the key it presents recorded once sign-in succeeds.
+    @discardableResult
+    func connect(host: String, username: String, password: String) async throws -> SSHHostKey {
         connectionLog("SSHConnectionManager: Connection Request")
         
         // Show connection metadata without exposing sensitive info
@@ -271,7 +290,7 @@ class SSHConnectionManager: ObservableObject, SSHClientProtocol {
         // override (set when Fast proved broken on some Mac this session) wins
         // over the user's persisted preference.
         let method = sessionMethodOverride ?? UserPreferences.shared.connectionMethod
-        sshClient = Self.makeTransport(for: method)
+        sshClient = transportFactory(method)
         activeConnectionMethod = method
         connectionEverResponded = false
         connectionLog("Transport: \(method.displayName)\(sessionMethodOverride != nil ? " (auto)" : "")")
@@ -279,13 +298,16 @@ class SSHConnectionManager: ObservableObject, SSHClientProtocol {
         connectionState = .connecting
         reconnectPending = false   // a connect attempt is now the active recovery
         currentCredentials = Credentials(host: host, username: username, password: password)
-        
+
+        let store = hostKeyStore
+        let expectation = store.expectation(for: host)
+
         return try await withCheckedThrowingContinuation { continuation in
             let client = self.client // Capture nonisolated client
             var hasResumed = false
             let connectionId = UUID().uuidString.prefix(8)
             
-            client.connect(host: host, username: username, password: password) { result in
+            client.connect(host: host, username: username, password: password, expecting: expectation) { result in
                 Task { @MainActor in
                     guard !hasResumed else {
                         connectionLog("⚠️ [\(connectionId)] Continuation already resumed, ignoring duplicate result: \(result)")
@@ -294,12 +316,16 @@ class SSHConnectionManager: ObservableObject, SSHClientProtocol {
                     hasResumed = true
                     
                     switch result {
-                    case .success:
+                    case .success(let hostKey):
                         connectionLog("✓ [\(connectionId)] Connection successful")
+                        if expectation == .firstUse {
+                            store.pinOnFirstUse(hostKey, for: host)
+                            connectionLog("🔑 [\(connectionId)] Recorded this Mac's host key (\(hostKey.keyType))")
+                        }
                         self.connectionState = .connected
                         self.consecutiveHeartbeatFailures = 0
                         self.recoveryDeadline = nil
-                        continuation.resume()
+                        continuation.resume(returning: hostKey)
                     case .failure(let error):
                         connectionLog("❌ [\(connectionId)] Connection failed: \(error)")
                         self.connectionState = .failed(error.localizedDescription)
@@ -406,9 +432,18 @@ class SSHConnectionManager: ObservableObject, SSHClientProtocol {
                     await onSuccess()
                     return
                 } catch {
-                    // Retrying can't turn password login on.
+                    // Retrying can't turn password login on, and a server
+                    // with the wrong host key will present it again.
                     let isPermanent: Bool
-                    if case SSHError.passwordLoginDisabled = error { isPermanent = true } else { isPermanent = false }
+                    switch error {
+                    case SSHError.passwordLoginDisabled, SSHError.hostKeyMismatch: isPermanent = true
+                    default: isPermanent = false
+                    }
+                    if case SSHError.hostKeyMismatch(let mismatch) = error,
+                       hostKeyMismatchHandler?(host, mismatch) == true {
+                        connectionLog("❌ Connect stopped: host key mismatch")
+                        return
+                    }
                     if isPermanent || attempt >= maxConnectAttempts {
                         connectionLog("❌ Connect failed after \(attempt) attempts: \(error.localizedDescription)")
                         onError(error)
@@ -491,12 +526,13 @@ class SSHConnectionManager: ObservableObject, SSHClientProtocol {
     
     // MARK: - SSHClientProtocol Conformance
     
-    /// Protocol-required connect method with completion handler
-    nonisolated func connect(host: String, username: String, password: String, completion: @escaping (Result<Void, Error>) -> Void) {
+    /// Protocol-required connect method with completion handler. The passed
+    /// expectation is ignored: the manager's own store decides what a host
+    /// must present, so a caller can't ask for less.
+    nonisolated func connect(host: String, username: String, password: String, expecting expectation: HostKeyExpectation, completion: @escaping (Result<SSHHostKey, Error>) -> Void) {
         Task {
             do {
-                try await self.connect(host: host, username: username, password: password)
-                completion(.success(()))
+                completion(.success(try await self.connect(host: host, username: username, password: password)))
             } catch {
                 completion(.failure(error))
             }
