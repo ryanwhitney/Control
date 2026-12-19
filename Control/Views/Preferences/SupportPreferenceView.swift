@@ -118,7 +118,18 @@ struct SupportPreferenceView: View {
             
             HStack{
                 Spacer()
-                VersionView()
+                VStack(spacing: 0) {
+                    VersionView()
+                    NavigationLink {
+                        LicensesView()
+                    } label: {
+                        Text("Licenses")
+                            .font(.footnote)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 10)
+                            .contentShape(Rectangle())
+                    }
+                }
                 Spacer()
             }
             Spacer()
