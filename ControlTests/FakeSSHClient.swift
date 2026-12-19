@@ -39,17 +39,42 @@ final class FakeSSHClient: SSHClientProtocol {
     /// The host key the fake server presents.
     var hostKey = SSHHostKey(fingerprint: "SHA256:fakeFAKEfakeFAKEfakeFAKEfakeFAKEfakeFAKEfak", keyType: "ssh-ed25519")
 
+    /// What the connection fails with before any key is exchanged, e.g. a
+    /// timeout. Nil reaches the server.
+    var failureBeforeKeyExchange: Error?
+
     /// What sign-in fails with once the host key has passed, e.g. a rejected
     /// password. Nil signs in.
     var signInFailure: Error?
 
+    /// Plays a server that stalls past the connect watchdog: the attempt is
+    /// reported as timed out first, and the key passes just after.
+    var acceptsKeyAfterTimingOut = false
+
     /// Judges `hostKey` against the expectation the way the real transport
     /// does: the key first, and sign-in only if it passes.
-    func connect(host: String, username: String, password: String, expecting expectation: HostKeyExpectation, completion: @escaping (Result<SSHHostKey, Error>) -> Void) {
+    func connect(host: String, username: String, password: String, expecting expectation: HostKeyExpectation, onHostKeyAccepted: (@Sendable (SSHHostKey) -> Void)?, completion: @escaping (Result<SSHHostKey, Error>) -> Void) {
         connectCalls.append(ConnectCall(host: host, expectation: expectation))
-        if case .pinned(let expected) = expectation, expected != hostKey {
+        if acceptsKeyAfterTimingOut {
+            completion(.failure(SSHError.timeout))
+            onHostKeyAccepted?(hostKey)
+            return
+        }
+        if let failureBeforeKeyExchange {
+            completion(.failure(failureBeforeKeyExchange))
+            return
+        }
+        switch expectation {
+        case .pinned(let expected) where expected != hostKey:
             completion(.failure(SSHError.hostKeyMismatch(HostKeyMismatch(expected: expected, presented: hostKey))))
-        } else if let signInFailure {
+            return
+        case .unreadableRecord:
+            completion(.failure(SSHError.hostKeyMismatch(HostKeyMismatch(expected: nil, presented: hostKey))))
+            return
+        case .firstUse, .pinned:
+            onHostKeyAccepted?(hostKey)
+        }
+        if let signInFailure {
             completion(.failure(signInFailure))
         } else {
             completion(.success(hostKey))

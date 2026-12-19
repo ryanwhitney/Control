@@ -6,14 +6,37 @@ import Foundation
 /// shares that suite's serialization and connection pool.
 extension LiveIntegrationTests {
 
+    /// What the transport reported while connecting, in order.
+    private final class Events: @unchecked Sendable {
+        private let lock = NSLock()
+        private var log: [String] = []
+        func note(_ event: String) {
+            lock.lock()
+            log.append(event)
+            lock.unlock()
+        }
+        var all: [String] {
+            lock.lock()
+            defer { lock.unlock() }
+            return log
+        }
+    }
+
     private static func connect(
         _ transport: LiveEnvironment.Transport,
         host: String, user: String, pass: String,
-        expecting expectation: HostKeyExpectation
+        expecting expectation: HostKeyExpectation,
+        events: Events = Events()
     ) async -> Result<SSHHostKey, Error> {
         let client: SSHClientProtocol = transport == .streaming ? SSHClient() : LegacySSHClient()
         let result: Result<SSHHostKey, Error> = await withCheckedContinuation { cont in
-            client.connect(host: host, username: user, password: pass, expecting: expectation) { cont.resume(returning: $0) }
+            client.connect(
+                host: host, username: user, password: pass, expecting: expectation,
+                onHostKeyAccepted: { events.note("accepted \($0.fingerprint)") }
+            ) { result in
+                events.note("finished")
+                cont.resume(returning: result)
+            }
         }
         client.disconnect()
         return result
@@ -33,9 +56,28 @@ extension LiveIntegrationTests {
     @Test(arguments: LiveEnvironment.Transport.allCases)
     func pinnedKeyConnects(_ transport: LiveEnvironment.Transport) async throws {
         let env = try await LivePool.shared.env(transport)
+        let events = Events()
         let result = await Self.connect(transport, host: env.host, user: env.username, pass: env.password,
-                                        expecting: .pinned(env.hostKey))
+                                        expecting: .pinned(env.hostKey), events: events)
         #expect(try result.get() == env.hostKey)
+        // An accepted change is recorded from this report, so it has to come
+        // exactly once and before sign-in finishes.
+        #expect(events.all == ["accepted \(env.hostKey.fingerprint)", "finished"])
+    }
+
+    /// A key that passes is reported even when sign-in then fails: by then
+    /// the password has gone to that key's holder.
+    @Test(arguments: LiveEnvironment.Transport.allCases)
+    func acceptedKeyIsReportedEvenWhenSignInFails(_ transport: LiveEnvironment.Transport) async throws {
+        let env = try await LivePool.shared.env(transport)
+        let events = Events()
+        let result = await Self.connect(transport, host: env.host, user: env.username, pass: env.password + "-wrong",
+                                        expecting: .pinned(env.hostKey), events: events)
+        guard case .failure(let error) = result, case SSHError.authenticationFailed = error else {
+            Issue.record("expected authenticationFailed over \(transport), got \(result)")
+            return
+        }
+        #expect(events.all == ["accepted \(env.hostKey.fingerprint)", "finished"])
     }
 
     /// A wrong password rides along on purpose. If the password were offered
@@ -46,12 +88,14 @@ extension LiveIntegrationTests {
     func otherKeyIsRefusedBeforeSignIn(_ transport: LiveEnvironment.Transport) async throws {
         let env = try await LivePool.shared.env(transport)
         let stranger = SSHHostKey(fingerprint: "SHA256:0000000000000000000000000000000000000000000", keyType: env.hostKey.keyType)
+        let events = Events()
         let result = await Self.connect(transport, host: env.host, user: env.username, pass: env.password + "-wrong",
-                                        expecting: .pinned(stranger))
+                                        expecting: .pinned(stranger), events: events)
         guard case .failure(let error) = result, case SSHError.hostKeyMismatch(let mismatch) = error else {
             Issue.record("expected hostKeyMismatch over \(transport), got \(result)")
             return
         }
+        #expect(events.all == ["finished"], "a refused key must never be reported as accepted")
         #expect(mismatch.expected == stranger)
         #expect(mismatch.presented == env.hostKey)
     }

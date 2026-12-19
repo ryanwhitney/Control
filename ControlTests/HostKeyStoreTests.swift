@@ -51,7 +51,7 @@ struct HostKeyStoreTests {
         #expect(store.expectation(for: "ryans-macbook-pro-2.local") == .firstUse)
     }
 
-    @Test func replaceStopsTrustingTheOldKeyButRemembersIt() {
+    @Test func replaceStopsTrustingTheOldKey() {
         let (defaults, name) = makeDefaults()
         defer { defaults.removePersistentDomain(forName: name) }
         let store = HostKeyStore(defaults: defaults)
@@ -61,10 +61,7 @@ struct HostKeyStoreTests {
         store.replace(with: keyB, for: "mac.local", at: later)
 
         #expect(store.expectation(for: "mac.local") == .pinned(keyB))
-        let record = store.record(for: "mac.local")
-        #expect(record?.replaced == keyA)
-        #expect(record?.replacedAt == later)
-        #expect(record?.pinnedAt == later)
+        #expect(store.record(for: "mac.local") == HostKeyStore.Record(key: keyB, pinnedAt: later))
     }
 
     @Test func replacingWithTheSameKeyChangesNothing() {
@@ -75,6 +72,74 @@ struct HostKeyStoreTests {
         store.pinOnFirstUse(keyA, for: "mac.local", at: first)
         store.replace(with: keyA, for: "mac.local", at: Date(timeIntervalSince1970: 2_000))
         #expect(store.record(for: "mac.local") == HostKeyStore.Record(key: keyA, pinnedAt: first))
+    }
+
+    // MARK: Stored data that can't be read
+
+    /// The stored shape as this version writes it. If a change to `Record`
+    /// stops this decoding, every existing user's records would become
+    /// unreadable on update: make the new field optional instead.
+    ///
+    /// The second record carries two fields that development builds wrote and
+    /// nothing reads any more.
+    @Test func recordsInTheShippedShapeStillDecode() throws {
+        let (defaults, name) = makeDefaults()
+        defer { defaults.removePersistentDomain(forName: name) }
+        let stored = """
+        {"mac.local":{"key":{"fingerprint":"SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","keyType":"ssh-ed25519"},"pinnedAt":1000},        "other.local":{"key":{"fingerprint":"SHA256:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB","keyType":"ssh-ed25519"},"pinnedAt":2000,        "replaced":{"fingerprint":"SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","keyType":"ssh-ed25519"},"replacedAt":2000}}
+        """
+        defaults.set(Data(stored.utf8), forKey: "PinnedHostKeys")
+        let store = HostKeyStore(defaults: defaults)
+        #expect(store.expectation(for: "mac.local") == .pinned(keyA))
+        #expect(store.expectation(for: "other.local") == .pinned(keyB))
+    }
+
+    /// A record that can't be read is not "no record". Its Mac must be
+    /// accepted again, and a first use must not slip in over it. Other Macs'
+    /// records are unaffected, and the unreadable one survives a rewrite.
+    @Test func unreadableRecordFailsClosedWithoutDisturbingTheRest() {
+        let (defaults, name) = makeDefaults()
+        defer { defaults.removePersistentDomain(forName: name) }
+        let stored = """
+        {"mac.local":{"someFutureShape":true},        "other.local":{"key":{"fingerprint":"SHA256:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB","keyType":"ssh-ed25519"},"pinnedAt":2000}}
+        """
+        defaults.set(Data(stored.utf8), forKey: "PinnedHostKeys")
+        let store = HostKeyStore(defaults: defaults)
+
+        #expect(store.expectation(for: "mac.local") == .unreadableRecord)
+        #expect(store.expectation(for: "other.local") == .pinned(keyB))
+        #expect(store.expectation(for: "never-seen.local") == .firstUse)
+
+        store.pinOnFirstUse(keyA, for: "mac.local")
+        #expect(store.expectation(for: "mac.local") == .unreadableRecord, "a first use must not overwrite it")
+
+        store.pinOnFirstUse(keyA, for: "third.local")   // forces a rewrite
+        #expect(HostKeyStore(defaults: defaults).expectation(for: "mac.local") == .unreadableRecord)
+
+        // Accepting a key is the way out.
+        store.replace(with: keyA, for: "mac.local")
+        #expect(store.record(for: "mac.local") == HostKeyStore(defaults: defaults).record(for: "mac.local"))
+        #expect(store.record(for: "mac.local")?.key == keyA)
+    }
+
+    /// If the stored data as a whole can't be read, which Macs had records is
+    /// unknowable. None may be treated as a first use, then or after.
+    @Test func unreadableStoreFailsClosedForEveryHostAndStaysThatWay() {
+        let (defaults, name) = makeDefaults()
+        defer { defaults.removePersistentDomain(forName: name) }
+        defaults.set(Data("not json at all".utf8), forKey: "PinnedHostKeys")
+        let store = HostKeyStore(defaults: defaults)
+
+        #expect(store.expectation(for: "mac.local") == .unreadableRecord)
+        store.pinOnFirstUse(keyA, for: "mac.local")
+        #expect(store.expectation(for: "mac.local") == .unreadableRecord, "there are no first uses any more")
+        store.replace(with: keyA, for: "mac.local")   // the user accepts it
+        #expect(store.expectation(for: "mac.local") == .pinned(keyA))
+
+        // A later launch reads the rewritten data fine, and still knows.
+        let later = HostKeyStore(defaults: defaults)
+        #expect(later.expectation(for: "mac.local") == .pinned(keyA))
+        #expect(later.expectation(for: "other.local") == .unreadableRecord)
     }
 
     @Test func forgetReturnsTheHostToFirstUse() {

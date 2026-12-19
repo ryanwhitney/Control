@@ -17,14 +17,22 @@ struct HostKeyPinningManagerTests {
         /// One fake per connect, as the manager builds a transport each time.
         private(set) var transports: [FakeSSHClient] = []
         var servedKey: SSHHostKey
+        var failureBeforeKeyExchange: Error?
+        var signInFailure: Error?
+        var acceptsKeyAfterTimingOut = false
+        private(set) var defaults: UserDefaults
 
         init(serving key: SSHHostKey) {
-            store = HostKeyStore(defaults: UserDefaults(suiteName: suiteName)!)
+            defaults = UserDefaults(suiteName: suiteName)!
+            store = HostKeyStore(defaults: defaults)
             servedKey = key
             manager.hostKeyStore = store
             manager.transportFactory = { [unowned self] _ in
                 let fake = FakeSSHClient()
                 fake.hostKey = self.servedKey
+                fake.failureBeforeKeyExchange = self.failureBeforeKeyExchange
+                fake.signInFailure = self.signInFailure
+                fake.acceptsKeyAfterTimingOut = self.acceptsKeyAfterTimingOut
                 self.transports.append(fake)
                 return fake
             }
@@ -97,13 +105,16 @@ struct HostKeyPinningManagerTests {
         #expect(rig.transports.count - before == 1)
     }
 
-    /// Accepting the change is the store's `replace`; the next connect then
-    /// demands the new key and nothing else.
-    @Test func acceptedChangeConnectsAndRetiresTheOldKey() async throws {
+    /// An accepted change is passed to the connect that follows it. That
+    /// connect demands the accepted key, and later ones demand it too.
+    @Test func acceptedChangeConnectsAndStopsTrustingTheOldKey() async throws {
         let rig = Rig(serving: keyA)
         try await rig.manager.connect(host: "mac.local", username: "u", password: "p")
         rig.servedKey = keyB
-        rig.store.replace(with: keyB, for: "mac.local")
+
+        try await rig.manager.connect(host: "mac.local", username: "u", password: "p", accepting: keyB)
+        #expect(rig.transports.last?.connectCalls == [.init(host: "mac.local", expectation: .pinned(keyB))])
+        #expect(rig.store.record(for: "mac.local")?.key == keyB)
 
         try await rig.manager.connect(host: "mac.local", username: "u", password: "p")
         #expect(rig.transports.last?.connectCalls == [.init(host: "mac.local", expectation: .pinned(keyB))])
@@ -111,17 +122,93 @@ struct HostKeyPinningManagerTests {
         rig.servedKey = keyA
         do {
             try await rig.manager.connect(host: "mac.local", username: "u", password: "p")
-            Issue.record("the retired key was accepted")
+            Issue.record("the old key was accepted")
         } catch SSHError.hostKeyMismatch(let mismatch) {
-            // The retired key coming back is recognizable from the record.
-            #expect(rig.store.record(for: "mac.local")?.replaced == mismatch.presented)
+            #expect(mismatch == HostKeyMismatch(expected: keyB, presented: keyA))
         }
+    }
+
+    /// An accepted key is recorded when the server proves it holds it, and
+    /// not before. An attempt that never reaches the Mac must leave the old
+    /// record standing, or the real Mac would be the one refused next time.
+    @Test func acceptedKeyIsNotRecordedIfTheMacIsNeverReached() async throws {
+        let rig = Rig(serving: keyA)
+        try await rig.manager.connect(host: "mac.local", username: "u", password: "p")
+        rig.servedKey = keyB
+        rig.failureBeforeKeyExchange = SSHError.timeout
+
+        await #expect(throws: SSHError.self) {
+            try await rig.manager.connect(host: "mac.local", username: "u", password: "p", accepting: self.keyB)
+        }
+        #expect(rig.store.expectation(for: "mac.local") == .pinned(keyA))
+    }
+
+    /// A server can stall until the watchdog gives up and present its key a
+    /// moment later. By then the attempt has been reported as failed and the
+    /// old saved password left in place on that basis, so the key must not be
+    /// recorded after the fact.
+    @Test func keyPassingAfterTheAttemptTimedOutIsNotRecorded() async throws {
+        let rig = Rig(serving: keyA)
+        try await rig.manager.connect(host: "mac.local", username: "u", password: "p")
+        rig.servedKey = keyB
+        rig.acceptsKeyAfterTimingOut = true
+
+        await #expect(throws: SSHError.self) {
+            try await rig.manager.connect(host: "mac.local", username: "u", password: "p", accepting: self.keyB)
+        }
+        #expect(rig.store.expectation(for: "mac.local") == .pinned(keyA))
+    }
+
+    /// Once the key has passed, the password is going to its holder whether
+    /// or not it is then accepted, so the record must already say so.
+    @Test func acceptedKeyIsRecordedEvenIfSignInThenFails() async throws {
+        let rig = Rig(serving: keyA)
+        try await rig.manager.connect(host: "mac.local", username: "u", password: "p")
+        rig.servedKey = keyB
+        rig.signInFailure = SSHError.authenticationFailed
+
+        await #expect(throws: SSHError.self) {
+            try await rig.manager.connect(host: "mac.local", username: "u", password: "p", accepting: self.keyB)
+        }
+        #expect(rig.store.expectation(for: "mac.local") == .pinned(keyB))
+    }
+
+    /// Accepting one key is not accepting any key. A third key answering the
+    /// accepting attempt is refused, and the record stays where it was.
+    @Test func acceptingOneKeyDoesNotAdmitAnother() async throws {
+        let keyC = SSHHostKey(fingerprint: "SHA256:CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC", keyType: "ssh-ed25519")
+        let rig = Rig(serving: keyA)
+        try await rig.manager.connect(host: "mac.local", username: "u", password: "p")
+        rig.servedKey = keyC
+
+        do {
+            try await rig.manager.connect(host: "mac.local", username: "u", password: "p", accepting: keyB)
+            Issue.record("a key other than the accepted one was admitted")
+        } catch SSHError.hostKeyMismatch(let mismatch) {
+            #expect(mismatch == HostKeyMismatch(expected: keyB, presented: keyC))
+        }
+        #expect(rig.store.expectation(for: "mac.local") == .pinned(keyA))
+    }
+
+    /// A record that can't be read blocks the connect; it is not a first use.
+    @Test func unreadableRecordBlocksTheConnect() async throws {
+        let rig = Rig(serving: keyA)
+        rig.defaults.set(Data(#"{"mac.local":{"someFutureShape":true}}"#.utf8), forKey: "PinnedHostKeys")
+        rig.manager.hostKeyStore = HostKeyStore(defaults: rig.defaults)
+
+        do {
+            try await rig.manager.connect(host: "mac.local", username: "u", password: "p")
+            Issue.record("connected to a Mac whose record couldn't be read")
+        } catch SSHError.hostKeyMismatch(let mismatch) {
+            #expect(mismatch == HostKeyMismatch(expected: nil, presented: keyA))
+        }
+        #expect(rig.transports.last?.connectCalls == [.init(host: "mac.local", expectation: .unreadableRecord)])
     }
 
     @Test func deletingAMacForgetsItsKey() async throws {
         let rig = Rig(serving: keyA)
         try await rig.manager.connect(host: "mac.local", username: "u", password: "p")
-        SavedConnections(hostKeyStore: rig.store).remove(hostname: "mac.local")
+        SavedConnections(hostKeyStore: rig.store, defaults: rig.defaults).remove(hostname: "mac.local")
         #expect(rig.store.expectation(for: "mac.local") == .firstUse)
     }
 }

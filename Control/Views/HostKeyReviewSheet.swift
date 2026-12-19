@@ -29,29 +29,17 @@ struct HostKeyReviewSheet: View {
         self._path = State(initialValue: path)
     }
 
-    /// The old identity is accepted from the first page, a new one from the
-    /// trust page; the check on the Mac offers whichever led to it.
-    private var acceptTitle: String {
-        issue.isReturnOfEarlierIdentity ? "Trust Old Identity" : "Trust This Mac"
-    }
-
     var body: some View {
         NavigationStack(path: $path) {
-            Group {
-                if let date = issue.earlierIdentityReplacedAt {
-                    EarlierIdentityPage(issue: issue, replacedAt: date, acceptTitle: acceptTitle, onAccept: onAccept, onDecline: onDecline)
-                } else {
-                    DifferentComputerPage(issue: issue, onDecline: onDecline)
+            DifferentComputerPage(issue: issue, onDecline: onDecline)
+                .navigationDestination(for: Page.self) { page in
+                    switch page {
+                    case .trust:
+                        TrustPage(issue: issue, onAccept: onAccept, onDecline: onDecline)
+                    case .checkOnMac:
+                        CheckOnMacPage(issue: issue, onAccept: onAccept, onDecline: onDecline)
+                    }
                 }
-            }
-            .navigationDestination(for: Page.self) { page in
-                switch page {
-                case .trust:
-                    TrustPage(issue: issue, acceptTitle: acceptTitle, onAccept: onAccept, onDecline: onDecline)
-                case .checkOnMac:
-                    CheckOnMacPage(issue: issue, acceptTitle: acceptTitle, onAccept: onAccept, onDecline: onDecline)
-                }
-            }
         }
         .themeTint(preferences.tintColorValue)
         .presentationDetents([.large])
@@ -86,7 +74,7 @@ private struct DifferentComputerPage: View {
                 )
             }
             NavigationLink(value: HostKeyReviewSheet.Page.trust) {
-                PanelRowLabel(title: "I Erased or Replaced This Mac")
+                PanelRowLabel(title: "I Erased, Restored, or Replaced This Mac")
             }
             .buttonStyle(.plain)
         } actions: {
@@ -97,14 +85,13 @@ private struct DifferentComputerPage: View {
 
 private struct TrustPage: View {
     let issue: HostKeyIssue
-    let acceptTitle: String
     let onAccept: () -> Void
     let onDecline: () -> Void
 
     var body: some View {
         HostKeyPage(
             title: "Trust this Mac?",
-            subtitle: "Erasing, reinstalling, or replacing a Mac gives it a new identity. If you did one of those, this is expected."
+            subtitle: "Erasing, reinstalling, restoring, or replacing a Mac gives it a new identity. If you’ve done one of those since you last connected, this is expected."
         ) {
             HostKeyPanel {
                 PanelEntry(
@@ -115,45 +102,7 @@ private struct TrustPage: View {
             CheckOnMacLink()
             PasswordNote()
         } actions: {
-            AcceptButton(title: acceptTitle, action: onAccept)
-            DeclineButton(action: onDecline)
-        }
-    }
-}
-
-/// The Mac is presenting a key that an earlier accepted change retired. A
-/// device can't present a key it doesn't hold, so this is the Mac Control
-/// first knew: either it switched back, or what was accepted in between
-/// wasn't it.
-private struct EarlierIdentityPage: View {
-    let issue: HostKeyIssue
-    let replacedAt: Date
-    let acceptTitle: String
-    let onAccept: () -> Void
-    let onDecline: () -> Void
-
-    var body: some View {
-        let day = HostKeyIssue.dayText(replacedAt)
-        HostKeyPage(
-            isRoot: true,
-            title: "This Mac has its old identity again",
-            subtitle: "On \(day) you trusted \(issue.computer.name) after its identity changed. Now it matches its old identity."
-        ) {
-            HostKeyPanel {
-                PanelEntry(
-                    heading: "Restored this Mac or switched startup disks?",
-                    detail: "Either one can bring the old identity back. This is expected."
-                )
-                Divider()
-                PanelEntry(
-                    heading: "Did neither?",
-                    detail: "Then what you trusted on \(day) wasn’t your Mac. You should change your Mac’s password."
-                )
-            }
-            CheckOnMacLink()
-            PasswordNote()
-        } actions: {
-            AcceptButton(title: acceptTitle, action: onAccept)
+            AcceptButton(action: onAccept)
             DeclineButton(action: onDecline)
         }
     }
@@ -163,7 +112,6 @@ private struct EarlierIdentityPage: View {
 /// screen. Offered, never required.
 private struct CheckOnMacPage: View {
     let issue: HostKeyIssue
-    let acceptTitle: String
     let onAccept: () -> Void
     let onDecline: () -> Void
 
@@ -187,7 +135,7 @@ private struct CheckOnMacPage: View {
                 }
             }
         } actions: {
-            AcceptButton(title: acceptTitle, action: onAccept)
+            AcceptButton(action: onAccept)
             DeclineButton(action: onDecline)
         }
     }
@@ -358,12 +306,11 @@ private struct DeclineButton: View {
 /// Deliberately plain: available in one tap, without being the button the
 /// eye lands on.
 private struct AcceptButton: View {
-    let title: String
     let action: () -> Void
 
     var body: some View {
         Button(action: action) {
-            Text(title)
+            Text("Trust This Mac")
                 .padding(.vertical, 11)
                 .frame(maxWidth: .infinity)
                 .glassPillLabel(tint: .primary)
@@ -607,20 +554,7 @@ private enum HostKeyReviewPreview {
     static let other = SSHHostKey(fingerprint: "SHA256:2Kug8N6AtOj8fzQCKPYKpH6A+7m6U6N5fia5nJY5q7c", keyType: "ssh-ed25519")
 
     static var changed: HostKeyIssue {
-        HostKeyIssue(
-            computer: computer,
-            mismatch: HostKeyMismatch(expected: original, presented: other),
-            record: HostKeyStore.Record(key: original, pinnedAt: .now)
-        )
-    }
-
-    static var returned: HostKeyIssue {
-        let replacedAt = Date.now.addingTimeInterval(-15 * 86_400)
-        return HostKeyIssue(
-            computer: computer,
-            mismatch: HostKeyMismatch(expected: other, presented: original),
-            record: HostKeyStore.Record(key: other, pinnedAt: replacedAt, replaced: original, replacedAt: replacedAt)
-        )
+        HostKeyIssue(computer: computer, mismatch: HostKeyMismatch(expected: original, presented: other))
     }
 }
 
@@ -641,13 +575,6 @@ private enum HostKeyReviewPreview {
 #Preview("Check on the Mac") {
     Color.clear.sheet(isPresented: .constant(true)) {
         HostKeyReviewSheet(issue: HostKeyReviewPreview.changed, path: [.trust, .checkOnMac], onAccept: {}, onDecline: {})
-    }
-    .preferredColorScheme(.dark)
-}
-
-#Preview("Old identity again") {
-    Color.clear.sheet(isPresented: .constant(true)) {
-        HostKeyReviewSheet(issue: HostKeyReviewPreview.returned, onAccept: {}, onDecline: {})
     }
     .preferredColorScheme(.dark)
 }

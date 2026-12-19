@@ -28,7 +28,7 @@ class LegacySSHClient: SSHClientProtocol {
         try? group.syncShutdownGracefully()
     }
 
-    func connect(host: String, username: String, password: String, expecting expectation: HostKeyExpectation, completion: @escaping (Result<SSHHostKey, Error>) -> Void) {
+    func connect(host: String, username: String, password: String, expecting expectation: HostKeyExpectation, onHostKeyAccepted: (@Sendable (SSHHostKey) -> Void)?, completion: @escaping (Result<SSHHostKey, Error>) -> Void) {
         let connectionId = String(UUID().uuidString.prefix(8))
         sshLog("🆔 [\(connectionId)] LegacySSHClient: Starting connection process")
 
@@ -47,6 +47,7 @@ class LegacySSHClient: SSHClientProtocol {
             username: username,
             password: password,
             expecting: expectation,
+            onHostKeyAccepted: onHostKeyAccepted,
             connectionId: connectionId,
             makeChildHandlers: { [SSHCommandHandler(), SSHChannelErrorHandler()] }
         ) { [weak self] result in

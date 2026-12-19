@@ -32,6 +32,7 @@ enum SSHTransportConnector {
         username: String,
         password: String,
         expecting expectation: HostKeyExpectation,
+        onHostKeyAccepted: (@Sendable (SSHHostKey) -> Void)? = nil,
         connectionId: String,
         makeChildHandlers: @escaping () -> [ChannelHandler],
         completion: @escaping (Result<Established, Error>) -> Void
@@ -57,6 +58,7 @@ enum SSHTransportConnector {
         }
 
         let hostKeyDelegate = HostKeyPinningDelegate(expectation: expectation)
+        hostKeyDelegate.onAccept = onHostKeyAccepted
         // Reported from here, ahead of NIOSSH tearing the connection down,
         // so the result is the rejection and not a generic network error.
         // This runs inside key exchange, on the read path: closing in place

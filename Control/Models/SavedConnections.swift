@@ -163,10 +163,18 @@ class SavedConnections: ObservableObject {
         }
     }
     
-    /// Drops the saved password and nothing else, so the next connect asks
-    /// for it. The row and its save preference stay as they are.
-    func forgetPassword(for hostname: String) {
-        removePassword(for: hostname)
+    /// Drops the saved password for this host under every spelling it's
+    /// saved as, and nothing else: the next connect asks for it, and the rows
+    /// and their save preferences stay as they are.
+    ///
+    /// Rows match by exact spelling while the host key record ignores case and
+    /// a trailing dot, so one Mac can have two rows sharing one record. A
+    /// password left under the other spelling would be sent without being
+    /// typed.
+    func forgetPasswords(forEverySpellingOf hostname: String) {
+        let name = HostKeyStore.normalize(hostname)
+        let spellings = Set(items.map(\.hostname).filter { HostKeyStore.normalize($0) == name }).union([hostname])
+        spellings.forEach(removePassword(for:))
     }
 
     private func removePassword(for hostname: String) {
@@ -217,7 +225,13 @@ class SavedConnections: ObservableObject {
         // Remove password from keychain
         removePassword(for: hostname)
         setOpensOnLaunch(false, for: hostname)
-        hostKeyStore.forget(host: hostname)
+        // Spellings of one hostname share a host key record, so it goes only
+        // with the last of them. Forgetting it sooner would leave the other
+        // row's saved password free to go to whatever answers next.
+        let name = HostKeyStore.normalize(hostname)
+        if !items.contains(where: { HostKeyStore.normalize($0.hostname) == name }) {
+            hostKeyStore.forget(host: hostname)
+        }
     }
 
     func setOpensOnLaunch(_ opensOnLaunch: Bool, for hostname: String) {

@@ -54,11 +54,15 @@ enum HostKeyExpectation: Equatable, Sendable {
     case firstUse
     /// Only this key will do.
     case pinned(SSHHostKey)
+    /// A record exists for this host but can't be read, so no key can be
+    /// checked against it. Nothing is accepted until the user accepts one.
+    case unreadableRecord
 }
 
 /// A server answered with a key other than the one recorded for the host.
 struct HostKeyMismatch: Equatable, Sendable {
-    let expected: SSHHostKey
+    /// Nil when the host's record couldn't be read.
+    let expected: SSHHostKey?
     let presented: SSHHostKey
 }
 
@@ -84,6 +88,10 @@ final class HostKeyPinningDelegate: NIOSSHClientServerAuthenticationDelegate {
     /// rejection itself instead of whatever error NIOSSH's teardown surfaces.
     var onReject: ((SSHError) -> Void)?
 
+    /// Runs when a key passes, before the promise succeeds: the last moment
+    /// before NIOSSH goes on to offer the password to that key's holder.
+    var onAccept: ((SSHHostKey) -> Void)?
+
     init(expectation: HostKeyExpectation) {
         self.expectation = expectation
     }
@@ -101,14 +109,21 @@ final class HostKeyPinningDelegate: NIOSSHClientServerAuthenticationDelegate {
 
         switch expectation {
         case .firstUse:
-            validationCompletePromise.succeed(())
+            accept(key, validationCompletePromise)
         case .pinned(let expected):
             if expected.fingerprint == key.fingerprint {
-                validationCompletePromise.succeed(())
+                accept(key, validationCompletePromise)
             } else {
                 reject(.hostKeyMismatch(HostKeyMismatch(expected: expected, presented: key)), validationCompletePromise)
             }
+        case .unreadableRecord:
+            reject(.hostKeyMismatch(HostKeyMismatch(expected: nil, presented: key)), validationCompletePromise)
         }
+    }
+
+    private func accept(_ key: SSHHostKey, _ promise: EventLoopPromise<Void>) {
+        onAccept?(key)
+        promise.succeed(())
     }
 
     private func reject(_ error: SSHError, _ promise: EventLoopPromise<Void>) {

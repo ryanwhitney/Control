@@ -115,7 +115,7 @@ class SSHClient: SSHClientProtocol, @unchecked Sendable {
         try? group.syncShutdownGracefully()
     }
 
-    func connect(host: String, username: String, password: String, expecting expectation: HostKeyExpectation, completion: @escaping (Result<SSHHostKey, Error>) -> Void) {
+    func connect(host: String, username: String, password: String, expecting expectation: HostKeyExpectation, onHostKeyAccepted: (@Sendable (SSHHostKey) -> Void)?, completion: @escaping (Result<SSHHostKey, Error>) -> Void) {
         let connectionId = String(UUID().uuidString.prefix(8))
         sshLog("⚯ [\(connectionId)] SSHClient: Connecting to \(host) as \(username)")
 
@@ -134,6 +134,7 @@ class SSHClient: SSHClientProtocol, @unchecked Sendable {
             username: username,
             password: password,
             expecting: expectation,
+            onHostKeyAccepted: onHostKeyAccepted,
             connectionId: connectionId,
             makeChildHandlers: { [SSHChannelErrorHandler()] }
         ) { [weak self] result in

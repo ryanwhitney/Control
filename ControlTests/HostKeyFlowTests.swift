@@ -21,6 +21,7 @@ struct HostKeyFlowTests {
         let viewModel: ConnectionsViewModel
         private(set) var transports: [FakeSSHClient] = []
         var servedKey: SSHHostKey
+        var failureBeforeKeyExchange: Error?
         var signInFailure: Error?
 
         var computer: Connection { viewModel.savedComputers.first { $0.host == host }! }
@@ -35,6 +36,7 @@ struct HostKeyFlowTests {
             manager.transportFactory = { [unowned self] _ in
                 let fake = FakeSSHClient()
                 fake.hostKey = self.servedKey
+                fake.failureBeforeKeyExchange = self.failureBeforeKeyExchange
                 fake.signInFailure = self.signInFailure
                 self.transports.append(fake)
                 return fake
@@ -79,6 +81,16 @@ struct HostKeyFlowTests {
             return issue
         }
 
+        /// The sign-in error's OK, as the app does it: the closed prompt's
+        /// binding is written once more, then the root view asks again.
+        func dismissSignInError() {
+            viewModel.isAuthenticating = false
+            viewModel.showingError = false
+            viewModel.password = ""
+            viewModel.lastErrorWasAuthFailure = false
+            viewModel.isAuthenticating = true
+        }
+
         /// Trust This Mac, then the sheet finishing its dismissal.
         func chooseTrust(_ issue: HostKeyIssue) {
             viewModel.acceptHostKeyChange(issue)
@@ -119,7 +131,6 @@ struct HostKeyFlowTests {
 
         let issue = rig.viewModel.hostKeyAlert
         #expect(issue?.mismatch == HostKeyMismatch(expected: Self.keyA, presented: Self.keyB))
-        #expect(issue?.isReturnOfEarlierIdentity == false)
         #expect(issue?.alertTitle == "Couldn’t Verify Test Mac")
         #expect(!rig.viewModel.navigateToControl)
         #expect(!rig.viewModel.showingError)
@@ -163,6 +174,7 @@ struct HostKeyFlowTests {
 
         #expect(rig.viewModel.isAuthenticating)
         #expect(rig.viewModel.pendingIdentityApproval == issue)
+        #expect(rig.viewModel.passwordPromptFollowsIdentityChange)
         #expect(rig.viewModel.username == "ryan")
         #expect(rig.viewModel.password.isEmpty, "the saved password must not be prefilled")
         #expect(rig.store.expectation(for: rig.host) == .pinned(Self.keyA), "nothing is recorded until the prompt is submitted")
@@ -171,6 +183,7 @@ struct HostKeyFlowTests {
         rig.viewModel.isAuthenticating = false
 
         #expect(rig.viewModel.pendingIdentityApproval == nil)
+        #expect(!rig.viewModel.passwordPromptFollowsIdentityChange)
         #expect(rig.store.expectation(for: rig.host) == .pinned(Self.keyA))
         #expect(rig.saved.password(for: rig.host) == "old-password")
         #expect(rig.transports.count == 1, "nothing connected after the warning")
@@ -187,13 +200,15 @@ struct HostKeyFlowTests {
 
         rig.viewModel.password = "new-password"
         rig.viewModel.connectWithNewCredentials(computer: issue.computer)
+        // The prompt stays up while it connects, and keeps its explanation.
+        #expect(rig.viewModel.isAuthenticating)
+        #expect(rig.viewModel.passwordPromptFollowsIdentityChange)
         await rig.wait(for: { rig.viewModel.navigateToControl }, "the control screen")
 
         #expect(rig.transports.last?.connectCalls == [.init(host: rig.host, expectation: .pinned(Self.keyB))])
-        let record = rig.store.record(for: rig.host)
-        #expect(record?.key == Self.keyB)
-        #expect(record?.replaced == Self.keyA)
+        #expect(rig.store.expectation(for: rig.host) == .pinned(Self.keyB))
         #expect(rig.viewModel.pendingIdentityApproval == nil)
+        #expect(!rig.viewModel.passwordPromptFollowsIdentityChange)
         #expect(rig.saved.password(for: rig.host) == "new-password")
     }
 
@@ -219,12 +234,90 @@ struct HostKeyFlowTests {
         #expect(rig.store.expectation(for: rig.host) == .pinned(Self.keyB))
         #expect(rig.saved.password(for: rig.host) == nil)
 
+        // The prompt comes back. It is the same prompt, so it still says
+        // why it's asking.
+        rig.dismissSignInError()
+        #expect(rig.viewModel.passwordPromptFollowsIdentityChange)
+
+        // Backing out of it ends that.
+        rig.viewModel.isAuthenticating = false
+        #expect(!rig.viewModel.passwordPromptFollowsIdentityChange)
+        rig.viewModel.isAuthenticating = true
+
         // The retry goes straight through on the accepted key.
         rig.signInFailure = nil
         rig.viewModel.password = "new-password"
         rig.viewModel.connectWithNewCredentials(computer: issue.computer)
         await rig.wait(for: { rig.viewModel.navigateToControl }, "the control screen")
         #expect(rig.saved.password(for: rig.host) == "new-password")
+        #expect(!rig.viewModel.passwordPromptFollowsIdentityChange)
+    }
+
+    /// A wrong password with no identity change behind it gets the plain
+    /// prompt back.
+    @Test func ordinaryWrongPasswordPromptHasNoIdentityNote() async {
+        let rig = Rig(serving: Self.keyA)
+        defer { rig.tearDown() }
+        rig.signInFailure = SSHError.authenticationFailed
+        rig.viewModel.selectComputer(rig.computer)
+        await rig.wait(for: { rig.viewModel.showingError }, "the sign-in error")
+
+        #expect(rig.viewModel.lastErrorWasAuthFailure)
+        rig.dismissSignInError()
+        #expect(rig.viewModel.isAuthenticating)
+        #expect(!rig.viewModel.passwordPromptFollowsIdentityChange)
+    }
+
+    /// Trusting away from home, on a connection that then drops: the Mac was
+    /// never reached, so nothing may have changed. The old record and saved
+    /// password stand, and the real Mac connects next time with no warning.
+    @Test func trustThenNeverReachingTheMacChangesNothing() async {
+        let rig = Rig(serving: Self.keyA)
+        defer { rig.tearDown() }
+        rig.store.pinOnFirstUse(Self.keyA, for: rig.host)
+        rig.servedKey = Self.keyB
+        await rig.tapAndExpectWarning()
+        guard let issue = rig.chooseLearnMore() else { return }
+        rig.chooseTrust(issue)
+
+        rig.failureBeforeKeyExchange = SSHError.timeout
+        rig.viewModel.password = "typed-password"
+        rig.viewModel.connectWithNewCredentials(computer: issue.computer)
+        await rig.wait(for: { rig.viewModel.showingError }, "the connection error")
+
+        #expect(rig.viewModel.pendingIdentityApproval == nil, "an approval is for one attempt")
+        #expect(!rig.viewModel.passwordPromptFollowsIdentityChange)
+        #expect(rig.store.expectation(for: rig.host) == .pinned(Self.keyA))
+        #expect(rig.saved.password(for: rig.host) == "old-password")
+
+        // Back home, the real Mac answers.
+        rig.viewModel.showingError = false
+        rig.failureBeforeKeyExchange = nil
+        rig.servedKey = Self.keyA
+        rig.viewModel.selectComputer(rig.computer)
+        await rig.wait(for: { rig.viewModel.navigateToControl }, "the control screen")
+        #expect(!rig.viewModel.showingHostKeyAlert)
+    }
+
+    /// The real Mac answering the attempt that was meant to accept a new key
+    /// is a failed attempt, not a stranger: no warning, and nothing changes.
+    @Test func knownMacAnsweringAnAcceptingAttemptIsNotWarnedAbout() async {
+        let rig = Rig(serving: Self.keyA)
+        defer { rig.tearDown() }
+        rig.store.pinOnFirstUse(Self.keyA, for: rig.host)
+        rig.servedKey = Self.keyB
+        await rig.tapAndExpectWarning()
+        guard let issue = rig.chooseLearnMore() else { return }
+        rig.chooseTrust(issue)
+
+        rig.servedKey = Self.keyA
+        rig.viewModel.password = "typed-password"
+        rig.viewModel.connectWithNewCredentials(computer: issue.computer)
+        await rig.wait(for: { rig.viewModel.showingError }, "the connection error")
+
+        #expect(!rig.viewModel.showingHostKeyAlert)
+        #expect(rig.store.expectation(for: rig.host) == .pinned(Self.keyA))
+        #expect(rig.saved.password(for: rig.host) == "old-password")
     }
 
     /// An approval is for one Mac. Signing in to another must not spend it.
@@ -247,37 +340,77 @@ struct HostKeyFlowTests {
         #expect(rig.saved.password(for: rig.host) == "old-password")
     }
 
-    // MARK: Old identity again
+    // MARK: Old key again
 
-    @Test func earlierIdentityComingBackIsRecognized() async throws {
-        let rig = Rig(serving: Self.keyA)
-        defer { rig.tearDown() }
-        let accepted = Date(timeIntervalSince1970: 1_796_000_000)
-        rig.store.pinOnFirstUse(Self.keyA, for: rig.host)
-        rig.store.replace(with: Self.keyB, for: rig.host, at: accepted)
-
-        // The Mac answers with the key that was retired.
-        await rig.tapAndExpectWarning()
-
-        let issue = try #require(rig.viewModel.hostKeyAlert)
-        #expect(issue.earlierIdentityReplacedAt == accepted)
-        #expect(issue.alertTitle == "Test Mac Has Its Old Identity Again")
-        #expect(issue.alertMessage.contains(HostKeyIssue.dayText(accepted)))
-        #expect(issue.alertMessage.contains("You should change your Mac’s password."))
-        #expect(rig.store.expectation(for: rig.host) == .pinned(Self.keyB), "still nothing changes without the user")
-    }
-
-    /// A key that is neither the recorded one nor the retired one is an
-    /// ordinary mismatch, even on a Mac with a history.
-    @Test func thirdKeyIsAnOrdinaryMismatch() async {
+    /// Nothing is remembered about a key once it is replaced. If it answers
+    /// again it gets the same warning as any other key, and nothing changes
+    /// without the user.
+    @Test func replacedKeyComingBackIsAnOrdinaryMismatch() async {
         let rig = Rig(serving: Self.keyA)
         defer { rig.tearDown() }
         rig.store.pinOnFirstUse(Self.keyA, for: rig.host)
         rig.store.replace(with: Self.keyB, for: rig.host)
-        rig.servedKey = SSHHostKey(fingerprint: "SHA256:CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC", keyType: "ssh-ed25519")
 
         await rig.tapAndExpectWarning()
-        #expect(rig.viewModel.hostKeyAlert?.isReturnOfEarlierIdentity == false)
+
+        let issue = rig.viewModel.hostKeyAlert
+        #expect(issue?.mismatch == HostKeyMismatch(expected: Self.keyB, presented: Self.keyA))
+        #expect(issue?.alertTitle == "Couldn’t Verify Test Mac")
+        #expect(issue?.alertMessage == "Control doesn’t recognize the Mac that answered, so it didn’t sign in.")
+        #expect(rig.store.expectation(for: rig.host) == .pinned(Self.keyB))
+    }
+
+    // MARK: Two rows for one Mac
+
+    /// Rows match by exact spelling; the record ignores case. A Mac typed in
+    /// lowercase and later tapped from Bonjour is two rows sharing one
+    /// record. Deleting one row must not strip the other of its protection.
+    @Test func deletingOneSpellingKeepsTheRecordForTheOther() async {
+        let rig = Rig(serving: Self.keyA)
+        defer { rig.tearDown() }
+        let alias = rig.host.uppercased()
+        rig.saved.add(hostname: alias, name: "Test Mac", username: "ryan", password: "alias-password", saveCredentials: true)
+        rig.saved.markAsConnected(alias)
+        defer { rig.saved.remove(hostname: alias) }
+        rig.store.pinOnFirstUse(Self.keyA, for: rig.host)
+
+        rig.viewModel.deleteConnection(hostname: rig.host)
+
+        #expect(rig.store.expectation(for: alias) == .pinned(Self.keyA))
+        #expect(rig.saved.password(for: alias) == "alias-password")
+
+        // Something else answers for the surviving row: still refused.
+        rig.servedKey = Self.keyB
+        let survivor = rig.viewModel.savedComputers.first { $0.host == alias }!
+        rig.viewModel.selectComputer(survivor)
+        await rig.wait(for: { rig.viewModel.showingHostKeyAlert }, "the host key warning")
+        #expect(rig.transports.last?.connectCalls == [.init(host: alias, expectation: .pinned(Self.keyA))])
+
+        // The last spelling takes the record with it.
+        rig.viewModel.deleteConnection(hostname: alias)
+        #expect(rig.store.expectation(for: alias) == .firstUse)
+    }
+
+    /// An accepted change drops the saved password under every spelling, so
+    /// the other row can't send its old one to the new identity untyped.
+    @Test func acceptedChangeForgetsThePasswordUnderEverySpelling() async {
+        let rig = Rig(serving: Self.keyA)
+        defer { rig.tearDown() }
+        let alias = rig.host.uppercased()
+        rig.saved.add(hostname: alias, name: "Test Mac", username: "ryan", password: "alias-password", saveCredentials: true)
+        defer { rig.saved.remove(hostname: alias) }
+        rig.store.pinOnFirstUse(Self.keyA, for: rig.host)
+        rig.servedKey = Self.keyB
+        await rig.tapAndExpectWarning()
+        guard let issue = rig.chooseLearnMore() else { return }
+        rig.chooseTrust(issue)
+
+        rig.viewModel.password = "new-password"
+        rig.viewModel.connectWithNewCredentials(computer: issue.computer)
+        await rig.wait(for: { rig.viewModel.navigateToControl }, "the control screen")
+
+        #expect(rig.saved.password(for: rig.host) == "new-password")
+        #expect(rig.saved.password(for: alias) == nil)
     }
 
     // MARK: Mid-session
@@ -350,21 +483,5 @@ struct HostKeyFlowTests {
         #expect(!rig.viewModel.showingHostKeyAlert)
         #expect(rig.viewModel.showingAddDialog)
         #expect(rig.store.expectation(for: rig.host) == .pinned(Self.keyA))
-    }
-
-    // MARK: Copy
-
-    @Test func dayTextOmitsTheYearOnlyWithinIt() {
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = TimeZone(identifier: "UTC")!
-        let december3 = calendar.date(from: DateComponents(year: 2026, month: 12, day: 3, hour: 12))!
-        let sameYear = calendar.date(from: DateComponents(year: 2026, month: 12, day: 18))!
-        let nextYear = calendar.date(from: DateComponents(year: 2027, month: 1, day: 4))!
-
-        let within = HostKeyIssue.dayText(december3, relativeTo: sameYear, calendar: calendar)
-        let across = HostKeyIssue.dayText(december3, relativeTo: nextYear, calendar: calendar)
-        #expect(!within.contains("2026"))
-        #expect(across.contains("2026"))
-        #expect(within.contains("3") && across.contains("3"))
     }
 }

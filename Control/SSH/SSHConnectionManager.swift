@@ -201,6 +201,30 @@ class SSHConnectionManager: ObservableObject, SSHClientProtocol {
     /// Replaceable so tests can drive `connect` with a fake transport.
     var transportFactory: (ConnectionMethod) -> SSHClientProtocol = SSHConnectionManager.makeTransport
 
+    /// Lets an accepted key be recorded only while its attempt is still open.
+    ///
+    /// The transport reports a passing key on its own thread, and a watchdog
+    /// can report the attempt as failed on another. A key that passes after
+    /// that, from a server slow enough to lose the race, must not be recorded
+    /// behind the caller's back: the caller has already acted on the record
+    /// as it stood, including leaving the old saved password in place.
+    private final class AcceptanceWindow: @unchecked Sendable {
+        private let lock = NSLock()
+        private var isClosed = false
+
+        func ifOpen(_ record: () -> Void) {
+            lock.lock()
+            defer { lock.unlock() }
+            if !isClosed { record() }
+        }
+
+        func close() {
+            lock.lock()
+            isClosed = true
+            lock.unlock()
+        }
+    }
+
     /// Builds the SSH transport for the selected connection method.
     private static func makeTransport(for method: ConnectionMethod) -> SSHClientProtocol {
         switch method {
@@ -272,8 +296,15 @@ class SSHConnectionManager: ObservableObject, SSHClientProtocol {
     /// A Mac with a recorded key must present it, or this throws
     /// `SSHError.hostKeyMismatch` before the password is offered. A Mac with
     /// none has the key it presents recorded once sign-in succeeds.
+    ///
+    /// `approved` is a changed key the user has just accepted for this Mac,
+    /// and the only way a record is ever replaced. This attempt then demands
+    /// that key instead of the recorded one, and records it at the moment the
+    /// server proves it holds it, which is also the last moment before the
+    /// password goes to it. An attempt that never gets that far leaves the
+    /// record as it was.
     @discardableResult
-    func connect(host: String, username: String, password: String) async throws -> SSHHostKey {
+    func connect(host: String, username: String, password: String, accepting approved: SSHHostKey? = nil) async throws -> SSHHostKey {
         connectionLog("SSHConnectionManager: Connection Request")
         
         // Show connection metadata without exposing sensitive info
@@ -300,14 +331,22 @@ class SSHConnectionManager: ObservableObject, SSHClientProtocol {
         currentCredentials = Credentials(host: host, username: username, password: password)
 
         let store = hostKeyStore
-        let expectation = store.expectation(for: host)
+        let expectation = approved.map { HostKeyExpectation.pinned($0) } ?? store.expectation(for: host)
+        let window = AcceptanceWindow()
+        let recordApproved: (@Sendable (SSHHostKey) -> Void)?
+        if approved != nil {
+            recordApproved = { key in window.ifOpen { store.replace(with: key, for: host) } }
+        } else {
+            recordApproved = nil
+        }
 
         return try await withCheckedThrowingContinuation { continuation in
             let client = self.client // Capture nonisolated client
             var hasResumed = false
             let connectionId = UUID().uuidString.prefix(8)
             
-            client.connect(host: host, username: username, password: password, expecting: expectation) { result in
+            client.connect(host: host, username: username, password: password, expecting: expectation, onHostKeyAccepted: recordApproved) { result in
+                window.close()
                 Task { @MainActor in
                     guard !hasResumed else {
                         connectionLog("⚠️ [\(connectionId)] Continuation already resumed, ignoring duplicate result: \(result)")
@@ -318,7 +357,7 @@ class SSHConnectionManager: ObservableObject, SSHClientProtocol {
                     switch result {
                     case .success(let hostKey):
                         connectionLog("✓ [\(connectionId)] Connection successful")
-                        if expectation == .firstUse {
+                        if approved == nil, expectation == .firstUse {
                             store.pinOnFirstUse(hostKey, for: host)
                             connectionLog("🔑 [\(connectionId)] Recorded this Mac's host key (\(hostKey.keyType))")
                         }
@@ -527,9 +566,9 @@ class SSHConnectionManager: ObservableObject, SSHClientProtocol {
     // MARK: - SSHClientProtocol Conformance
     
     /// Protocol-required connect method with completion handler. The passed
-    /// expectation is ignored: the manager's own store decides what a host
-    /// must present, so a caller can't ask for less.
-    nonisolated func connect(host: String, username: String, password: String, expecting expectation: HostKeyExpectation, completion: @escaping (Result<SSHHostKey, Error>) -> Void) {
+    /// expectation and callback are ignored: the manager's own store decides
+    /// what a host must present, so a caller can't ask for less.
+    nonisolated func connect(host: String, username: String, password: String, expecting expectation: HostKeyExpectation, onHostKeyAccepted: (@Sendable (SSHHostKey) -> Void)?, completion: @escaping (Result<SSHHostKey, Error>) -> Void) {
         Task {
             do {
                 completion(.success(try await self.connect(host: host, username: username, password: password)))

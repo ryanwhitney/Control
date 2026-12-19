@@ -278,9 +278,9 @@ private struct AuthenticationSheet: View {
                 username: $viewModel.username,
                 password: $viewModel.password,
                 saveCredentials: $viewModel.saveCredentials,
-                note: viewModel.pendingIdentityApproval == nil
-                    ? nil
-                    : "Since this Mac’s identity changed, you’ll need to enter its password again.",
+                note: viewModel.passwordPromptFollowsIdentityChange
+                    ? "Since this Mac’s identity changed, you’ll need to enter its password again."
+                    : nil,
                 onSuccess: { _, nickname in
                     let updatedComputer = Connection(
                         id: computer.id,

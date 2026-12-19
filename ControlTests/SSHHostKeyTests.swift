@@ -39,6 +39,9 @@ struct SSHHostKeyTests {
         /// What `onReject` was handed, and whether the promise was still
         /// pending when it ran.
         let rejection: (error: SSHError, beforePromiseFailed: Bool)?
+        /// What `onAccept` was handed, and whether the promise was still
+        /// pending when it ran.
+        let acceptance: (key: SSHHostKey, beforePromiseSucceeded: Bool)?
     }
 
     private func judge(_ line: String, expecting expectation: HostKeyExpectation) async throws -> Verdict {
@@ -46,25 +49,28 @@ struct SSHHostKeyTests {
         let key = try Self.publicKey(line)
 
         // Everything on the loop, as NIOSSH calls the delegate.
-        let outcome: (Result<Void, Error>, (SSHError, Bool)?, SSHHostKey?) = try await loop.submit {
+        let outcome: (Result<Void, Error>, (SSHError, Bool)?, SSHHostKey?, (SSHHostKey, Bool)?) = try await loop.submit {
             let delegate = HostKeyPinningDelegate(expectation: expectation)
             let promise = loop.makePromise(of: Void.self)
             var settled = false
             var rejection: (SSHError, Bool)?
+            var acceptance: (SSHHostKey, Bool)?
             var result: Result<Void, Error> = .success(())
             promise.futureResult.whenComplete {
                 settled = true
                 result = $0
             }
             delegate.onReject = { rejection = ($0, !settled) }
+            delegate.onAccept = { acceptance = ($0, !settled) }
             delegate.validateHostKey(hostKey: key, validationCompletePromise: promise)
-            return (result, rejection, delegate.presented)
+            return (result, rejection, delegate.presented, acceptance)
         }.get()
 
         return Verdict(
             result: outcome.0,
             presented: outcome.2,
-            rejection: outcome.1.map { (error: $0.0, beforePromiseFailed: $0.1) }
+            rejection: outcome.1.map { (error: $0.0, beforePromiseFailed: $0.1) },
+            acceptance: outcome.3.map { (key: $0.0, beforePromiseSucceeded: $0.1) }
         )
     }
 
@@ -75,11 +81,31 @@ struct SSHHostKeyTests {
         #expect(verdict.rejection == nil)
     }
 
+    /// `onAccept` is where an accepted change is recorded, so it has to run
+    /// while NIOSSH is still waiting: once the promise succeeds, the password
+    /// is on its way.
     @Test func pinnedKeyIsAccepted() async throws {
         let pinned = SSHHostKey(fingerprint: Self.ed25519Fingerprint, keyType: "ssh-ed25519")
         let verdict = try await judge(Self.ed25519Line, expecting: .pinned(pinned))
         #expect(throws: Never.self) { try verdict.result.get() }
         #expect(verdict.rejection == nil)
+        let acceptance = try #require(verdict.acceptance)
+        #expect(acceptance.key == pinned)
+        #expect(acceptance.beforePromiseSucceeded)
+    }
+
+    /// With a record that can't be read there is nothing to compare against,
+    /// so no key passes, including the right one.
+    @Test func unreadableRecordRejectsEveryKey() async throws {
+        let verdict = try await judge(Self.ed25519Line, expecting: .unreadableRecord)
+        guard case .failure(let error) = verdict.result,
+              case SSHError.hostKeyMismatch(let mismatch) = error else {
+            Issue.record("expected hostKeyMismatch, got \(verdict.result)")
+            return
+        }
+        #expect(mismatch.expected == nil)
+        #expect(mismatch.presented.fingerprint == Self.ed25519Fingerprint)
+        #expect(verdict.acceptance == nil)
     }
 
     /// The rejection has to reach the caller as a mismatch carrying both keys,
@@ -97,6 +123,7 @@ struct SSHHostKeyTests {
         #expect(mismatch.expected == pinned)
         #expect(mismatch.presented.fingerprint == Self.ecdsaFingerprint)
 
+        #expect(verdict.acceptance == nil, "a rejected key must never be reported as accepted")
         let rejection = try #require(verdict.rejection)
         #expect(rejection.beforePromiseFailed)
         guard case .hostKeyMismatch(let reported) = rejection.error else {
