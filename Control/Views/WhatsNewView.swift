@@ -104,9 +104,7 @@ struct WhatsNewView: View {
                             } label: {
                                 continueLabel
                             }
-                            .buttonStyle(.glass)
-                            .glassEffect(.regular.tint(.green).interactive())
-                            .tint(.green)
+                            .glassPillButtonStyle(tint: .accentColor)
                             .padding(.horizontal)
                             .padding(.vertical, 16)
                         } else {
