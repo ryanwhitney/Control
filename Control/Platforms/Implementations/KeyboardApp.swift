@@ -11,7 +11,7 @@ struct KeyboardApp: AppPlatform {
     let id = "keyboard"
     let name = "Keyboard"
     /// The one platform whose name alone doesn't say what it drives.
-    let listDescription: String? = "Works with whatever app is foregrounded on your Mac."
+    let listDescription: String? = "Works with whatever app is open on your Mac."
     let defaultEnabled = true
     let controlStyle: ControlStyle = .keyPad
     // Deliberately NOT `checksStatusOnlyWhenVisible`: that's for reads that
@@ -29,6 +29,8 @@ struct KeyboardApp: AppPlatform {
 
     /// No app to bring forward, so the permission check must not activate one.
     var targetsFrontmostApp: Bool { true }
+
+    var assistiveAccessNeed: AssistiveAccessNeed { .allApps(device: "keyboard", sends: "key presses") }
 
     /// `errAEEventNotPermitted` — the error a denied Automation prompt raises.
     private static let notAuthorizedErrorNumber = -1743
@@ -58,6 +60,10 @@ struct KeyboardApp: AppPlatform {
     /// Accessibility. The prompting guard asks with `AXIsProcessTrustedWithOptions`
     /// instead, at top level: inside the tell, System Events would be the asker.
     ///
+    /// Either guard then asks whether the grant reaches every app: on macOS 27.3
+    /// it can be limited to a list, which passes both checks above while presses
+    /// to any other app are still refused.
+    ///
     /// Delimiters are saved *above* the `try` and restored in both paths: they're
     /// global to the interpreter, and Fast keeps one alive per channel, so an
     /// error between set and restore would leak ":" into every later command —
@@ -68,20 +74,21 @@ struct KeyboardApp: AppPlatform {
     private func statusScript(assistiveAccessGuard: AssistiveAccessGuard) -> String {
         let sep = ScriptTokens.fieldSeparator
         let denied = "return \"\(ScriptTokens.accessibilityRequired)\""
+        let limitedCheck = AssistiveAccessScript.limitedGrantCheck(rethrowing: Self.notAuthorizedErrorNumber)
         var promptLine = ""
-        var checkLine = ""
+        var guardLines: [String] = []
         switch assistiveAccessGuard {
         case .none:
             break
         case .check:
-            checkLine = "\n    if not (UI elements enabled) then \(denied)"
+            guardLines = ["if not (UI elements enabled) then \(denied)"] + limitedCheck
         case .prompt:
-            let js = "ObjC.import('ApplicationServices');"
-                + "$.AXIsProcessTrustedWithOptions($({AXTrustedCheckOptionPrompt:true}))"
-            promptLine = "if not (run script \"\(js)\" in \"JavaScript\") then \(denied)\n"
+            promptLine = "if not (\(AssistiveAccessScript.request)) then \(denied)\n"
+            guardLines = limitedCheck
         }
+        let guardBlock = guardLines.map { "\n    " + $0 }.joined()
         return """
-        \(promptLine)tell application "System Events"\(checkLine)
+        \(promptLine)tell application "System Events"\(guardBlock)
             set frontApp to ""
             set savedDelims to AppleScript's text item delimiters
             try

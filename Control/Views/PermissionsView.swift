@@ -16,7 +16,29 @@ enum PlatformPermissionState: Equatable {
         case .granted: return "permission granted"
         case .failed(.automation): return "app control permission needed"
         case .failed(.accessibility): return "key press permission needed"
+        case .failed(.accessibilityLimited): return "key press permission limited to certain apps"
         case .failed(nil): return "permission check timed out"
+        }
+    }
+
+    /// What a status read says about the app's permissions.
+    init(statusOutput output: String) {
+        let trimmed = output.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed == ScriptTokens.accessibilityLimited {
+            self = .failed(.accessibilityLimited)
+        } else if trimmed == ScriptTokens.accessibilityRequired
+                    || ScriptTokens.indicatesAssistiveAccessDenied(output) {
+            // IINA/mpv/TV never return the sentinel — their scripts carry no
+            // assistive-access guard — so the refusal itself catches them.
+            self = .failed(.accessibility)
+        } else if output.contains("Not authorized to send Apple events") {
+            self = .failed(.automation)
+        } else {
+            // TODO: a closed app can't be exercised, so it lands here as
+            // granted — IINA/mpv return their own "Not running" status, and
+            // the check's `activate` only waits 500ms for a cold launch. The
+            // control screen catches it reactively on first use.
+            self = .granted
         }
     }
 }
@@ -29,7 +51,13 @@ struct PermissionsView: View, SSHConnectedView {
     /// Only the apps being granted in this pass, which may be a subset of the
     /// connection's full list — callers don't re-check what's already set up.
     let enabledPlatforms: Set<String>
-    let onComplete: () -> Void
+    /// Everything chosen for this Mac, of which `enabledPlatforms` is the part
+    /// being checked. Only here to tell whether turning apps off leaves any.
+    let wholeSelection: Set<String>
+    /// With the apps turned off on this screen, which must not be saved.
+    let onComplete: (_ declined: Set<String>) -> Void
+    /// Turning those apps off would leave none, so the choice goes back a step.
+    let onReturnToAppSelection: (_ declined: Set<String>) -> Void
 
     @StateObject internal var connectionManager = SSHConnectionManager.shared
     @State private var permissionStates: [String: PlatformPermissionState] = [:]
@@ -48,11 +76,22 @@ struct PermissionsView: View, SSHConnectedView {
     /// The failed platform whose instructions are open, so dismissing can
     /// re-check just that one.
     @State private var helpFor: PermissionHelpRequest?
+    /// Apps turned off here rather than given the full-control permission.
+    @State private var declined: Set<String> = []
+    /// The apps whose full-control instructions are open. Captured when they
+    /// open: the live list empties the moment the Mac allows them, while the
+    /// sheet is still on its way out.
+    @State private var fullControlSetUp: FullControlSetUpRequest?
 
     struct PermissionHelpRequest: Identifiable {
         let platformId: String
         let kind: PermissionKind
         var id: String { platformId }
+    }
+
+    struct FullControlSetUpRequest: Identifiable {
+        let platformIds: [String]
+        var id: String { platformIds.joined(separator: ",") }
     }
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dismiss) private var dismiss
@@ -117,12 +156,42 @@ struct PermissionsView: View, SSHConnectedView {
             }
         }
         .sheet(item: $helpFor) { help in
-            PermissionsHelpSheet(kind: help.kind)
+            helpSheet(for: help)
                 .onDisappear {
                     // Just this one: a full sweep re-activates every app on the
                     // Mac, too intrusive to do on the chance they fixed it.
                     Task { await checkPermission(for: help.platformId) }
                 }
+        }
+        .sheet(item: $fullControlSetUp) { request in
+            FullControlPermissionSheet(
+                platforms: PlatformRegistry.allPlatforms.filter { request.platformIds.contains($0.id) },
+                isLimited: request.platformIds.contains { state(of: $0) == .failed(.accessibilityLimited) },
+                onDecline: { stopUsing(request.platformIds) },
+                refresh: { filingRequest in
+                    // The check that opened this is seconds old; only the
+                    // steps need the Mac read again.
+                    guard filingRequest else { return }
+                    await recheckFullControl(request.platformIds)
+                }
+            )
+        }
+    }
+
+    @ViewBuilder
+    private func helpSheet(for help: PermissionHelpRequest) -> some View {
+        if let platform = PlatformRegistry.allPlatforms.first(where: { $0.id == help.platformId }) {
+            PermissionGuidanceSheet(
+                platform: platform,
+                kind: help.kind,
+                macOSVersion: connectionManager.macOSVersion,
+                fullControlPlatforms: [platform],
+                onDecline: nil,
+                refresh: { filingRequest in
+                    guard filingRequest else { return }
+                    _ = await runIsolated(AssistiveAccessScript.request, description: "request assistive access")
+                }
+            )
         }
     }
 
@@ -152,7 +221,7 @@ struct PermissionsView: View, SSHConnectedView {
                 }
                 try await paceSuccessBeat(.milliseconds(500))
                 withAnimation(.spring()) {
-                    onComplete()
+                    onComplete(declined)
                 }
             } catch {}
         }
@@ -163,7 +232,7 @@ struct PermissionsView: View, SSHConnectedView {
     @MainActor
     private func paceSuccessBeat(_ interval: Duration) async throws {
         try await Task.sleep(for: interval)
-        while showingPermissionsNameExplanation {
+        while showingPermissionsNameExplanation || fullControlSetUp != nil {
             try await Task.sleep(for: .milliseconds(250))
         }
     }
@@ -190,12 +259,22 @@ struct PermissionsView: View, SSHConnectedView {
                 ScrollView(showsIndicators: false) {
                     HStack{EmptyView()}.frame(height: headerHeight)
                     LazyVStack(alignment: .leading, spacing: 8) {
-                        ForEach(PlatformRegistry.allPlatforms.filter { enabledPlatforms.contains($0.id) }, id: \.id) { platform in
+                        ForEach(PlatformRegistry.allPlatforms.filter { platformsInPass.contains($0.id) }, id: \.id) { platform in
                             let fixableKind = fixableKind(for: platform.id)
+                            let needsSetUp = needsFullControlSetUp(platform)
+                            let isMarked = marksFullControl(platform)
                             HStack {
                                 Text(platform.name)
+                                if isMarked {
+                                    FullControlMarker()
+                                }
                                 Spacer()
-                                permissionStatusIcon(for: platform.id)
+                                if needsSetUp {
+                                    Text(FullControlCopy.rowAction)
+                                        .foregroundStyle(.tint)
+                                } else {
+                                    permissionStatusIcon(for: platform.id)
+                                }
                                 if fixableKind != nil {
                                     Image(systemName: "chevron.right")
                                         .font(.footnote.weight(.semibold))
@@ -212,15 +291,17 @@ struct PermissionsView: View, SSHConnectedView {
                             // would be a sliver.
                             .contentShape(.rect(cornerRadius: 12))
                             .onTapGesture {
-                                if let fixableKind {
+                                if needsSetUp {
+                                    openFullControlSetUp()
+                                } else if let fixableKind {
                                     helpFor = PermissionHelpRequest(platformId: platform.id, kind: fixableKind)
                                 }
                             }
                             // So an unchecked row reads "not checked yet" rather
                             // than a bare app name.
                             .accessibilityElement(children: .ignore)
-                            .accessibilityLabel(platform.name)
-                            .accessibilityValue(state(of: platform.id).spokenStatus)
+                            .accessibilityLabel(isMarked ? "\(platform.name), \(ProtectionOverrideCopy.markerMeaning)" : platform.name)
+                            .accessibilityValue(spokenStatus(of: platform))
                             .accessibilityAddTraits(fixableKind != nil ? .isButton : [])
                             .accessibilityHint(fixableKind != nil ? "Shows how to fix this on your Mac" : "")
                         }
@@ -285,10 +366,102 @@ struct PermissionsView: View, SSHConnectedView {
         .navigationTitle("")
     }
 
+    /// The apps still being checked: the pass, less any turned off here.
+    private var platformsInPass: Set<String> {
+        enabledPlatforms.subtracting(declined)
+    }
+
     private var enabledPlatformNames: [String] {
         PlatformRegistry.allPlatforms
-            .filter { enabledPlatforms.contains($0.id) }
+            .filter { platformsInPass.contains($0.id) }
             .map { $0.name }
+    }
+
+    private var usesProtectionOverride: Bool {
+        connectionManager.macOSVersion?.usesProtectionOverride == true
+    }
+
+    private func marksFullControl(_ platform: any AppPlatform) -> Bool {
+        usesProtectionOverride && platform.assistiveAccessNeed.isAllApps
+    }
+
+    /// True when the check found this app short of the full-control
+    /// permission, which is set up with a warning to read and a way to back
+    /// out. Not an error to fix, so the row doesn't show one.
+    private func needsFullControlSetUp(_ platform: any AppPlatform) -> Bool {
+        guard case .failed(.some(let kind)) = state(of: platform.id) else { return false }
+        return PermissionGuidance.resolve(
+            kind: kind,
+            need: platform.assistiveAccessNeed,
+            macOSVersion: connectionManager.macOSVersion
+        ) == .fullControl
+    }
+
+    private var platformsNeedingSetUp: [any AppPlatform] {
+        PlatformRegistry.allPlatforms.filter { platformsInPass.contains($0.id) && needsFullControlSetUp($0) }
+    }
+
+    /// True once the check is through and those apps are all that's left, so
+    /// the main button moves on to them instead of checking again.
+    private var offersSetUp: Bool {
+        let pending = platformsNeedingSetUp.map(\.id)
+        guard !pending.isEmpty, !isChecking else { return false }
+        return platformsInPass.allSatisfy { permissionStates[$0] == .granted || pending.contains($0) }
+    }
+
+    private func spokenStatus(of platform: any AppPlatform) -> String {
+        needsFullControlSetUp(platform) ? FullControlCopy.rowSpokenStatus : state(of: platform.id).spokenStatus
+    }
+
+    private func openFullControlSetUp() {
+        fullControlSetUp = FullControlSetUpRequest(platformIds: platformsNeedingSetUp.map(\.id))
+    }
+
+    /// Turns those apps off for this Mac instead of granting them.
+    private func stopUsing(_ platformIds: [String]) {
+        fullControlSetUp = nil
+        let nowDeclined = declined.union(platformIds)
+        let remaining = wholeSelection.subtracting(nowDeclined)
+        // Ids the app no longer lists don't count as something left to control.
+        guard PlatformRegistry.allPlatforms.contains(where: { remaining.contains($0.id) }) else {
+            onReturnToAppSelection(nowDeclined)
+            return
+        }
+        declined = nowDeclined
+    }
+
+    /// One quiet read per app while the instructions are open: no `checking`
+    /// flash under the sheet, and no retries, since the next read is seconds
+    /// away. Closes the instructions once nothing needs them.
+    private func recheckFullControl(_ platformIds: [String]) async {
+        for platformId in platformIds {
+            guard let platform = PlatformRegistry.allPlatforms.first(where: { $0.id == platformId }),
+                  case .success(let output) = await runIsolated(platform.fetchState(), description: "\(platform.name): fetch status (waiting)")
+            else { continue }
+            permissionStates[platformId] = PlatformPermissionState(statusOutput: output)
+        }
+        let stillNeeded = PlatformRegistry.allPlatforms.contains {
+            platformIds.contains($0.id) && needsFullControlSetUp($0)
+        }
+        guard !stillNeeded else { return }
+        fullControlSetUp = nil
+
+        // The override covers every app, so it has also settled any row that
+        // was waiting on key presses for its own.
+        for platform in PlatformRegistry.allPlatforms where platformsInPass.contains(platform.id) && !platformIds.contains(platform.id) {
+            guard case .failed(.some(let kind)) = state(of: platform.id), kind.isAssistiveAccess,
+                  case .success(let output) = await runIsolated(platform.fetchState(), description: "\(platform.name): fetch status (after override)")
+            else { continue }
+            permissionStates[platform.id] = PlatformPermissionState(statusOutput: output)
+        }
+    }
+
+    private func runIsolated(_ script: String, description: String) async -> Result<String, Error> {
+        await withCheckedContinuation { continuation in
+            connectionManager.executeCommandIsolated(script, description: description) { result in
+                continuation.resume(returning: result)
+            }
+        }
     }
 
     private func state(of platformId: String) -> PlatformPermissionState {
@@ -323,7 +496,7 @@ struct PermissionsView: View, SSHConnectedView {
 
     private var actionButtons: some View {
         VStack(spacing: 10){
-            Button(action: onComplete) {
+            Button(action: { onComplete(declined) }) {
                 Text("Skip")
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 11)
@@ -336,9 +509,13 @@ struct PermissionsView: View, SSHConnectedView {
             .accessibilityHint("Skip permission checks and continue")
 
             Button {
-                Task { await checkAllPermissions() }
+                if offersSetUp {
+                    openFullControlSetUp()
+                } else {
+                    Task { await checkAllPermissions() }
+                }
             } label: {
-                Text("Check Permissions")
+                Text(offersSetUp ? FullControlCopy(platforms: platformsNeedingSetUp).setUpTitle : "Check Permissions")
                     .padding(.vertical, 11)
                     .frame(maxWidth: .infinity)
                     .glassPillLabel(tint: .accentColor)
@@ -349,37 +526,40 @@ struct PermissionsView: View, SSHConnectedView {
             .frame(maxWidth: .infinity)
             .disabled(isChecking || allPermissionsGranted || connectionManager.connectionState != .connected)
             .opacity(connectionManager.connectionState == .connected ? 1 : 0.5)
-            .accessibilityHint(isChecking ? "Currently checking permissions" : allPermissionsGranted ? "All permissions already granted" : "Check app permissions on your Mac")
-            // One button, so "Learn why" isn't a sliver of a tap target.
-            Button {
-                showingPermissionsNameExplanation = true
-            } label: {
-                (Text("This may open permission dialogs for “sshd-keygen-wrapper” on your Mac. ")
-                    .foregroundStyle(.secondary)
-                    + Text("Learn why")
-                    .foregroundStyle(.tint))
-                    .font(.footnote)
-                    .multilineTextAlignment(.center)
+            .accessibilityHint(offersSetUp ? "Shows how to set this up on your Mac" : isChecking ? "Currently checking permissions" : allPermissionsGranted ? "All permissions already granted" : "Check app permissions on your Mac")
+            // The dialogs it describes have been and gone by then.
+            if !offersSetUp {
+                // One button, so "Learn why" isn't a sliver of a tap target.
+                Button {
+                    showingPermissionsNameExplanation = true
+                } label: {
+                    (Text("This may open permission dialogs for “sshd-keygen-wrapper” on your Mac. ")
+                        .foregroundStyle(.secondary)
+                        + Text("Learn why")
+                        .foregroundStyle(.tint))
+                        .font(.footnote)
+                        .multilineTextAlignment(.center)
+                }
+                .buttonStyle(.plain)
+                .padding(.horizontal)
+                .accessibilityHint("Explains why the dialogs name sshd-keygen-wrapper instead of Control")
             }
-            .buttonStyle(.plain)
-            .padding(.horizontal)
-            .accessibilityHint("Explains why the dialogs name sshd-keygen-wrapper instead of Control")
-            // A sheet, not an alert: alerts can't carry the screenshot.
-            .sheet(isPresented: $showingPermissionsNameExplanation) {
-                PermissionsNameExplanationSheet()
-            }
+        }
+        // A sheet, not an alert: alerts can't carry the screenshot.
+        .sheet(isPresented: $showingPermissionsNameExplanation) {
+            PermissionsNameExplanationSheet()
         }
         .toolbarBackground(.hidden, for: .navigationBar)
     }
 
     private var allPermissionsGranted: Bool {
-        enabledPlatforms.allSatisfy { platformId in
+        platformsInPass.allSatisfy { platformId in
             permissionStates[platformId] == .granted
         }
     }
 
     private var isChecking: Bool {
-        enabledPlatforms.contains { platformId in
+        platformsInPass.contains { platformId in
             permissionStates[platformId] == .checking
         }
     }
@@ -391,9 +571,9 @@ struct PermissionsView: View, SSHConnectedView {
         defer { isCheckSweepRunning = false }
 
         viewLog("PermissionsView: Starting permission check for all platforms", view: "PermissionsView")
-        viewLog("Enabled platforms: \(enabledPlatforms)", view: "PermissionsView")
+        viewLog("Enabled platforms: \(platformsInPass)", view: "PermissionsView")
 
-        for platformId in enabledPlatforms {
+        for platformId in platformsInPass {
             if case .failed = permissionStates[platformId] ?? .initial {
                 viewLog("Resetting failed state for \(platformId)", view: "PermissionsView")
                 permissionStates[platformId] = .initial
@@ -401,7 +581,7 @@ struct PermissionsView: View, SSHConnectedView {
         }
 
         await withTaskGroup(of: Void.self) { group in
-            for platformId in enabledPlatforms {
+            for platformId in platformsInPass {
                 if permissionStates[platformId] != .granted {
                     group.addTask {
                         await checkPermission(for: platformId)
@@ -411,21 +591,21 @@ struct PermissionsView: View, SSHConnectedView {
         }
         
         viewLog("Permission check complete. Results:", view: "PermissionsView")
-        for platformId in enabledPlatforms {
+        for platformId in platformsInPass {
             viewLog("  \(platformId): \(permissionStates[platformId] ?? .initial)", view: "PermissionsView")
         }
 
         // The all-granted case is announced by the success transition instead.
         if !allPermissionsGranted {
-            let grantedCount = enabledPlatforms.filter { permissionStates[$0] == .granted }.count
+            let grantedCount = platformsInPass.filter { permissionStates[$0] == .granted }.count
             // Named with the grant each needs, so the summary is actionable.
             let failedNames = PlatformRegistry.allPlatforms
-                .filter { enabledPlatforms.contains($0.id) }
+                .filter { platformsInPass.contains($0.id) }
                 .compactMap { platform -> String? in
                     guard case .failed = state(of: platform.id) else { return nil }
-                    return "\(platform.name), \(state(of: platform.id).spokenStatus)"
+                    return "\(platform.name), \(spokenStatus(of: platform))"
                 }
-            var summary = "Permission check finished. \(grantedCount) of \(enabledPlatforms.count) granted."
+            var summary = "Permission check finished. \(grantedCount) of \(platformsInPass.count) granted."
             if !failedNames.isEmpty {
                 summary += " Needs attention: \(failedNames.joined(separator: "; "))."
             }
@@ -453,11 +633,7 @@ struct PermissionsView: View, SSHConnectedView {
             """
 
             viewLog("Activating \(platform.name)...", view: "PermissionsView")
-            let activateResult = await withCheckedContinuation { continuation in
-                connectionManager.executeCommandIsolated(activateScript, description: "\(platform.name): activate") { result in
-                    continuation.resume(returning: result)
-                }
-            }
+            let activateResult = await runIsolated(activateScript, description: "\(platform.name): activate")
 
             switch activateResult {
             case .success:
@@ -472,36 +648,13 @@ struct PermissionsView: View, SSHConnectedView {
         let stateScript = platform.fetchState()
 
         viewLog("Checking permissions for \(platform.name) by fetching state...", view: "PermissionsView")
-        let stateResult = await withCheckedContinuation { continuation in
-            connectionManager.executeCommandIsolated(stateScript, description: "\(platform.name): fetch status") { result in
-                continuation.resume(returning: result)
-            }
-        }
+        let stateResult = await runIsolated(stateScript, description: "\(platform.name): fetch status")
 
         switch stateResult {
         case .success(let output):
             viewLog("Permission check result for \(platform.name):", view: "PermissionsView")
             viewLog("Output: \(output)", view: "PermissionsView")
-            
-            if output.trimmingCharacters(in: .whitespacesAndNewlines) == ScriptTokens.accessibilityRequired {
-                viewLog("❌ \(platform.name): Accessibility permission needed", view: "PermissionsView")
-                permissionStates[platformId] = .failed(.accessibility)
-            } else if ScriptTokens.indicatesAssistiveAccessDenied(output) {
-                // IINA/mpv/TV never return the sentinel — their scripts carry no
-                // assistive-access guard — so this is where they're caught.
-                viewLog("❌ \(platform.name): Accessibility permission needed", view: "PermissionsView")
-                permissionStates[platformId] = .failed(.accessibility)
-            } else if output.contains("Not authorized to send Apple events") {
-                viewLog("❌ \(platform.name): Permission denied", view: "PermissionsView")
-                permissionStates[platformId] = .failed(.automation)
-            } else {
-                // TODO: a closed app can't be exercised, so it lands here as
-                // granted — IINA/mpv return their own "Not running" status, and
-                // the `activate` above only waits 500ms for a cold launch. The
-                // control screen catches it reactively on first use.
-                viewLog("✓ \(platform.name): Permission granted", view: "PermissionsView")
-                permissionStates[platformId] = .granted
-            }
+            record(PlatformPermissionState(statusOutput: output), for: platform)
         case .failure(let error):
             viewLog("Initial permission check failed for \(platform.name): \(error)", view: "PermissionsView")
             // No response usually means the prompt is still up. Bounded by wall
@@ -516,28 +669,13 @@ struct PermissionsView: View, SSHConnectedView {
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
 
                 viewLog("Retry attempt \(attempts + 1) for \(platform.name)", view: "PermissionsView")
-                let retryResult = await withCheckedContinuation { continuation in
-                    connectionManager.executeCommandIsolated(stateScript, description: "\(platform.name): fetch status (retry \(attempts + 1))") { result in
-                        continuation.resume(returning: result)
-                    }
-                }
+                let retryResult = await runIsolated(stateScript, description: "\(platform.name): fetch status (retry \(attempts + 1))")
 
                 switch retryResult {
                 case .success(let output):
                     viewLog("Retry successful for \(platform.name)", view: "PermissionsView")
                     viewLog("Output: \(output)", view: "PermissionsView")
-                    
-                    if output.trimmingCharacters(in: .whitespacesAndNewlines) == ScriptTokens.accessibilityRequired
-                        || ScriptTokens.indicatesAssistiveAccessDenied(output) {
-                        viewLog("❌ \(platform.name): Accessibility permission needed", view: "PermissionsView")
-                        permissionStates[platformId] = .failed(.accessibility)
-                    } else if output.contains("Not authorized to send Apple events") {
-                        viewLog("❌ \(platform.name): Permission still denied after retry", view: "PermissionsView")
-                        permissionStates[platformId] = .failed(.automation)
-                    } else {
-                        viewLog("✓ \(platform.name): Permission granted after retry", view: "PermissionsView")
-                        permissionStates[platformId] = .granted
-                    }
+                    record(PlatformPermissionState(statusOutput: output), for: platform)
                     return
                 case .failure(let error):
                     viewLog("Retry \(attempts + 1) failed for \(platform.name): \(error)", view: "PermissionsView")
@@ -548,6 +686,11 @@ struct PermissionsView: View, SSHConnectedView {
             viewLog("❌ \(platform.name): Permission check timed out after \(attempts) attempts (60s)", view: "PermissionsView")
             permissionStates[platformId] = .failed(nil)
         }
+    }
+
+    private func record(_ state: PlatformPermissionState, for platform: any AppPlatform) {
+        viewLog("\(state == .granted ? "✓" : "❌") \(platform.name): \(state.spokenStatus)", view: "PermissionsView")
+        permissionStates[platform.id] = state
     }
 }
 
@@ -642,6 +785,8 @@ private struct PermissionsNameExplanationSheet: View {
         username: ProcessInfo.processInfo.environment["ENV_USER"] ?? "",
         password: ProcessInfo.processInfo.environment["ENV_PASS"] ?? "",
         enabledPlatforms: ["music", "vlc", "tv", "safari", "chrome"],
-        onComplete: {}
+        wholeSelection: ["music", "vlc", "tv", "safari", "chrome"],
+        onComplete: { _ in },
+        onReturnToAppSelection: { _ in }
     )
 }

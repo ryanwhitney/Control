@@ -9,7 +9,7 @@ struct PermissionsHelpSheet: View {
     private var title: String {
         switch kind {
         case .automation: return "Automation permission needed"
-        case .accessibility: return "Device Control permission needed"
+        case .accessibility, .accessibilityLimited: return "Device Control permission needed"
         }
     }
 
@@ -17,7 +17,7 @@ struct PermissionsHelpSheet: View {
         switch kind {
         case .automation:
             return "Your Mac asks permission for each app Control works with. You only have to do this once."
-        case .accessibility:
+        case .accessibility, .accessibilityLimited:
             return "These controls need permission to send key presses to your Mac. You only have to do this once."
         }
     }
@@ -25,7 +25,7 @@ struct PermissionsHelpSheet: View {
     private var mailSubject: String {
         switch kind {
         case .automation: return "📱 Automation permissions help/question"
-        case .accessibility: return "📱 Device Control permissions help/question"
+        case .accessibility, .accessibilityLimited: return "📱 Device Control permissions help/question"
         }
     }
 
@@ -39,7 +39,7 @@ struct PermissionsHelpSheet: View {
                 HelpSheetStep(text: Text("Go to ") + Text("Privacy & Security").bold() + Text(", then ") + Text("Automation").bold() + Text(".")),
                 HelpSheetStep(text: Text("Find ") + Text("sshd-keygen-wrapper").bold() + Text(", then turn on the apps you want to control as well as ") + Text("System Events").bold() + Text(".")),
             ]
-        case .accessibility:
+        case .accessibility, .accessibilityLimited:
             return [
                 openSettings,
                 HelpSheetStep(
@@ -60,8 +60,19 @@ struct PermissionsHelpSheet: View {
         ) {
             HelpSheetSteps(steps: steps)
         } explainer: {
-            Text("Why **`sshd-keygen-wrapper`**?")
-            Text("Control only runs on your phone, so your Mac can’t permission it by name. `sshd-keygen-wrapper` is the built-in macOS process that Control uses to send commands to your Mac, so that’s what needs permissions enabled.")
+            LauncherNameExplainer()
+        }
+    }
+}
+
+/// Why the Mac's settings name sshd-keygen-wrapper and not Control.
+struct LauncherNameExplainer: View {
+    static let text = Text("Because Control only lives on your phone, your Mac can’t set specific permission for it. **sshd-keygen-wrapper** is the built-in macOS process that Control uses to send commands to your Mac, so that’s what needs permissions enabled.")
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text("Why **sshd-keygen-wrapper**?")
+            Self.text
         }
     }
 }

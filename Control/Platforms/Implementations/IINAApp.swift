@@ -7,6 +7,7 @@ struct IINAApp: AppPlatform {
     // Reading play/pause requires foregrounding IINA to reach its menu bar, so
     // it's kept out of the global sweep and refreshed only when its tab is visible.
     let checksStatusOnlyWhenVisible = true
+    let assistiveAccessNeed: AssistiveAccessNeed = .ownApp
     
     var supportedActions: [ActionConfig] {
         [.previousTrack, .skipBackward(10), .playPause, .skipForward(10), .nextTrack]

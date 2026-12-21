@@ -153,8 +153,13 @@ extension ActionConfig {
 enum PermissionKind: Identifiable, Equatable {
     case automation
     case accessibility
+    /// Granted for a list of apps only (macOS 27.3 and later), which isn't
+    /// enough for a platform that acts on whatever is in front.
+    case accessibilityLimited
 
     var id: Self { self }
+
+    var isAssistiveAccess: Bool { self != .automation }
 }
 
 struct AppState: Equatable {
@@ -177,6 +182,7 @@ protocol AppPlatform: Identifiable {
     var minActionInterval: TimeInterval { get }
     var fetchStateIsSelfGuarding: Bool { get }
     var targetsFrontmostApp: Bool { get }
+    var assistiveAccessNeed: AssistiveAccessNeed { get }
     var experimental: Bool { get }
     var reasonForExperimental: String { get }
     var controlStyle: ControlStyle { get }
@@ -214,6 +220,8 @@ extension AppPlatform {
     /// True for platforms acting on whatever is frontmost: activating an app
     /// would change that, so the permission check skips its activate step.
     var targetsFrontmostApp: Bool { false }
+
+    var assistiveAccessNeed: AssistiveAccessNeed { .none }
 
     /// The shared separated shape below. Platforms that post-process (IINA,
     /// Safari) or read a different field (VLC) override this.

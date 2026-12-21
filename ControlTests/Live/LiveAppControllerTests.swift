@@ -44,6 +44,35 @@ extension LiveIntegrationTests {
         #expect(state.error == nil, "status errored over \(transport): \(state.error ?? "")")
     }
 
+    /// The macOS 27.3 permission screens are gated on this one read, so it has
+    /// to come back as a version over both transports: whatever framing a
+    /// transport puts around a text result, the parse must see through it.
+    @Test(arguments: LiveEnvironment.Transport.allCases)
+    func macOSVersionIsReadFromTheMac(_ transport: LiveEnvironment.Transport) async throws {
+        let env = try await LivePool.shared.env(transport)
+        let output = try await env.run(MacOSVersion.readScript)
+        let version = try #require(MacOSVersion(scriptOutput: output), "not a version over \(transport): \(output)")
+        #expect(version.major >= 11)
+    }
+
+    /// Keyboard's guarded status carries the check for an app-only grant. On
+    /// a real Mac it must come back as a status or one of the two sentinels,
+    /// whichever grant the Mac holds, and never as a script error.
+    @Test(arguments: LiveEnvironment.Transport.allCases)
+    func keyboardGuardedStatusRunsOnTheMac(_ transport: LiveEnvironment.Transport) async throws {
+        let env = try await LivePool.shared.env(transport)
+        let scripts = [
+            KeyboardApp().combinedStatusScript(assumingAssistiveAccess: false),
+            KeyboardApp().fetchState(),
+        ]
+        for script in scripts {
+            let output = try await env.run(script, channelKey: "keyboard")
+            let isSentinel = [ScriptTokens.accessibilityRequired, ScriptTokens.accessibilityLimited].contains(output)
+            let isStatus = output.components(separatedBy: ScriptTokens.fieldSeparator).count == 3
+            #expect(isSentinel || isStatus, "unexpected reply over \(transport): \(output)")
+        }
+    }
+
     /// Rapid `setVolume` calls — a slider drag — must coalesce to the *latest*
     /// value and that value must actually land on the Mac. The hermetic twin
     /// asserts the coalescing; this asserts the whole path through the trailing

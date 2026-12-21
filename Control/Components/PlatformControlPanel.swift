@@ -14,6 +14,12 @@ struct PlatformControl: View {
     let selectedName: String
     let onSelectPage: (Int) -> Void
     let titleFocus: AccessibilityFocusState<String?>.Binding
+    /// The connected Mac's, which decides the instructions "How to fix this"
+    /// opens.
+    var macOSVersion: MacOSVersion?
+    /// Turns the given apps off for this Mac, for someone who would rather not
+    /// grant the full-control permission.
+    var onStopUsing: ((Set<String>) -> Void)?
     @EnvironmentObject var controller: AppController
     @StateObject private var preferences = UserPreferences.shared
     @State private var showingExperimentalAlert = false
@@ -78,6 +84,28 @@ struct PlatformControl: View {
         let position = "app \(selectedIndex + 1) of \(pageCount)"
         guard selectedIndex != pageIndex else { return position }
         return "\(position), \(selectedName)"
+    }
+
+    /// The enabled apps that share the full-control permission: explained, set
+    /// up, and turned off together.
+    private var fullControlPlatforms: [any AppPlatform] {
+        controller.platforms.needingFullControl
+    }
+
+    /// Nil when those apps are all there is, since an empty list would bring
+    /// the defaults back.
+    private var stopUsingFullControlApps: (() -> Void)? {
+        guard let onStopUsing else { return nil }
+        let ids = Set(fullControlPlatforms.map(\.id))
+        guard controller.platforms.contains(where: { !ids.contains($0.id) }) else { return nil }
+        return {
+            permissionHelpKind = nil
+            onStopUsing(ids)
+        }
+    }
+
+    private func guidance(for kind: PermissionKind) -> PermissionGuidance {
+        PermissionGuidance.resolve(kind: kind, need: platform.assistiveAccessNeed, macOSVersion: macOSVersion)
     }
 
     private var transportRow: some View {
@@ -260,8 +288,28 @@ struct PlatformControl: View {
         .sheet(isPresented: $showingKeyPadEditor) {
             KeyPadEditorView()
         }
-        .sheet(item: $permissionHelpKind) { kind in
-            PermissionsHelpSheet(kind: kind)
+        .sheet(item: $permissionHelpKind) { openedKind in
+            PermissionGuidanceSheet(
+                platform: platform,
+                // The live kind where there is one, so the sheet follows the
+                // Mac from "not allowed" to "allowed for certain apps".
+                kind: state.permissionKind ?? openedKind,
+                macOSVersion: macOSVersion,
+                fullControlPlatforms: fullControlPlatforms,
+                onDecline: stopUsingFullControlApps,
+                refresh: { filingRequest in
+                    if filingRequest {
+                        await controller.requestAssistiveAccess()
+                    }
+                    await controller.updateState(for: platform, force: true)
+                }
+            )
+        }
+        .onChange(of: state.permissionKind) { _, newKind in
+            // Those instructions wait on the Mac, and this is it answering.
+            if newKind == nil, let openedKind = permissionHelpKind, guidance(for: openedKind) == .fullControl {
+                permissionHelpKind = nil
+            }
         }
     }
 }

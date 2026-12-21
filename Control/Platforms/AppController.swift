@@ -216,6 +216,12 @@ class AppController: ObservableObject {
                 return
             }
 
+            if trimmed == ScriptTokens.accessibilityLimited {
+                assistiveAccessVerified.remove(platform.id)
+                updateStateIfChanged(platform.id, Self.accessibilityLimitedState)
+                return
+            }
+
             if output.contains("Not authorized to send Apple events") {
                 updateStateIfChanged(platform.id, Self.permissionsRequiredState)
             } else if ScriptTokens.indicatesAssistiveAccessDenied(output) {
@@ -344,6 +350,17 @@ class AppController: ObservableObject {
         }
     }
 
+    /// Files the request for assistive access with macOS. On 27.3 that is what
+    /// lists the SSH launcher under Recently Requested, where the instructions
+    /// send people. The control screen's own status read only ever checks.
+    func requestAssistiveAccess() async {
+        _ = await executeCommand(
+            AssistiveAccessScript.request,
+            channelKey: "system",
+            description: "system: request assistive access"
+        )
+    }
+
     /// Enforces `minActionInterval` for the platforms that declare one (TV's
     /// key-code actions can overload the channel), recording the send when it's
     /// allowed through. Shared by both action paths.
@@ -469,6 +486,14 @@ class AppController: ObservableObject {
         title: "Permissions Required",
         subtitle: "",
         permissionKind: .accessibility
+    )
+
+    /// Assistive access exists but for a list of apps, and this platform acts
+    /// on whatever is in front.
+    private static let accessibilityLimitedState = AppState(
+        title: "Permissions Required",
+        subtitle: "",
+        permissionKind: .accessibilityLimited
     )
 
     private func updateStateIfChanged(_ platformId: String, _ newState: AppState) {

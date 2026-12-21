@@ -12,6 +12,12 @@ class SSHConnectionManager: ObservableObject, SSHClientProtocol {
     /// `connect()` before any command is dispatched, and only read thereafter.
     private nonisolated(unsafe) var sshClient: SSHClientProtocol
     private var currentCredentials: Credentials?
+    /// The connected Mac's macOS version, once it has answered. Kept across a
+    /// reconnect to the same Mac so screens that depend on it don't flicker.
+    @Published private(set) var macOSVersion: MacOSVersion?
+    private var macOSVersionHost: String?
+    /// Non-nil once this connection has asked, so each connection asks once.
+    private var macOSVersionLoad: Task<Void, Never>?
     private var connectionLostHandler: (@MainActor (Error?) -> Void)?
     private var pathMonitor: NWPathMonitor?
     private let monitorQueue = DispatchQueue(label: "SSHPathMonitor")
@@ -328,6 +334,12 @@ class SSHConnectionManager: ObservableObject, SSHClientProtocol {
 
         connectionState = .connecting
         reconnectPending = false   // a connect attempt is now the active recovery
+        macOSVersionLoad?.cancel()
+        macOSVersionLoad = nil
+        if macOSVersionHost != host {
+            macOSVersion = nil
+            macOSVersionHost = nil
+        }
         currentCredentials = Credentials(host: host, username: username, password: password)
 
         let store = hostKeyStore
@@ -563,6 +575,42 @@ class SSHConnectionManager: ObservableObject, SSHClientProtocol {
         }
     }
     
+    /// Asks the connected Mac for its macOS version, once per connection. The
+    /// screens that guide people through permissions differ by version, and
+    /// showing one Mac another version's steps is worse than showing none.
+    func loadMacOSVersionIfNeeded() {
+        guard macOSVersionLoad == nil, connectionState == .connected,
+              let host = currentCredentials?.host else { return }
+        macOSVersionLoad = Task { [weak self] in
+            // The Compatibility transport's first command on a fresh
+            // connection can fail outright.
+            for _ in 0..<3 {
+                guard let self, !Task.isCancelled, self.connectionState == .connected else { return }
+                let version = await self.readMacOSVersion()
+                guard !Task.isCancelled else { return }
+                if let version {
+                    connectionLog("Mac is running macOS \(version.major).\(version.minor)")
+                    self.macOSVersion = version
+                    self.macOSVersionHost = host
+                    return
+                }
+                try? await Task.sleep(for: .seconds(1))
+            }
+            guard !Task.isCancelled else { return }
+            // Unanswered: the next screen to connect may ask again.
+            self?.macOSVersionLoad = nil
+        }
+    }
+
+    private func readMacOSVersion() async -> MacOSVersion? {
+        await withCheckedContinuation { continuation in
+            executeCommandOnDedicatedChannel("system", MacOSVersion.readScript, description: "system: macOS version") { result in
+                let output = try? result.get()
+                continuation.resume(returning: output.flatMap(MacOSVersion.init(scriptOutput:)))
+            }
+        }
+    }
+
     // MARK: - SSHClientProtocol Conformance
     
     /// Protocol-required connect method with completion handler. The passed

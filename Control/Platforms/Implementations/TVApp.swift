@@ -7,6 +7,8 @@ struct TVApp: AppPlatform {
     // TV's skip actions are key-code driven and can overload the channel when
     // tapped rapidly; AppController spaces actions by this much.
     let minActionInterval: TimeInterval = 0.3
+    /// Only the skips: TV has no command for them, so they go as arrow keys.
+    let assistiveAccessNeed: AssistiveAccessNeed = .ownApp
 
     var supportedActions: [ActionConfig] {
         [.skipBackward(10), .playPause, .skipForward(10)]

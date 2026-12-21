@@ -34,6 +34,10 @@ enum ScriptTokens {
     /// without this the readout reports healthy while every press is refused.
     static let accessibilityRequired = "VC7NOACCESS_\(nonce)"
 
+    /// Returned instead when the launcher has assistive access for a list of
+    /// apps and the platform needs every app.
+    static let accessibilityLimited = "VC7APPSONLY_\(nonce)"
+
     /// macOS's own refusal of a synthesized key press or UI-scripted action,
     /// which needs assistive access rather than the Automation grant everything
     /// else asks for. Matched by both the controller and the permission check.

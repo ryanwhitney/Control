@@ -172,7 +172,9 @@ struct ControlView: View, SSHConnectedView {
                     selectedIndex: selectedPlatformIndex,
                     selectedName: appController.platforms[safe: selectedPlatformIndex]?.name ?? "",
                     onSelectPage: { selectPlatform(at: $0) },
-                    titleFocus: $focusedPlatformId
+                    titleFocus: $focusedPlatformId,
+                    macOSVersion: connectionManager.macOSVersion,
+                    onStopUsing: { stopUsing($0) }
                 )
                 .padding(.top, isPhoneLandscape ? 0 : -54)
 
@@ -512,6 +514,28 @@ struct ControlView: View, SSHConnectedView {
     }
 
 
+
+    /// Turns apps off for this Mac from the control screen, where Manage Apps
+    /// would otherwise be the only way.
+    private func stopUsing(_ platformIds: Set<String>) {
+        // An empty saved list means the defaults are showing.
+        var remaining = enabledPlatforms.isEmpty ? Set(appController.platforms.map(\.id)) : enabledPlatforms
+        remaining.subtract(platformIds)
+        guard appController.platforms.contains(where: { remaining.contains($0.id) }) else { return }
+
+        savedConnections.updateEnabledPlatforms(host, platforms: remaining)
+        if platformIds.contains(KeyboardApp().id) {
+            // Turned off on purpose, so nothing should point back at it as new.
+            preferences.markKeyboardHintChooseAppsSeen()
+        }
+        updateAppControllerPlatforms()
+        // The pages before this one may be the ones that just went.
+        selectedPlatformIndex = 0
+        let visiblePlatformId = appController.platforms.first?.id
+        Task {
+            await appController.performInitialRefresh(visiblePlatformId: visiblePlatformId)
+        }
+    }
 
     /// Switches the page and re-anchors VoiceOver focus on the incoming title
     /// once the pager settles. Only the latest switch's re-anchor survives, so

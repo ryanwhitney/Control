@@ -95,6 +95,7 @@ extension SSHConnectedView {
             password: password,
             onSuccess: { 
                 viewLog("✓ \(viewName): SSH connection successful", view: viewName)
+                connectionManager.loadMacOSVersionIfNeeded()
                 onSSHConnected()
             },
             onError: { error in
