@@ -585,15 +585,18 @@ class SSHConnectionManager: ObservableObject, SSHClientProtocol {
             // The Compatibility transport's first command on a fresh
             // connection can fail outright.
             for _ in 0..<3 {
-                guard let self, !Task.isCancelled, self.connectionState == .connected else { return }
-                let version = await self.readMacOSVersion()
-                guard !Task.isCancelled else { return }
-                if let version {
+                guard let self, !Task.isCancelled else { return }
+                // A connection that is recovering is waited out like a failed
+                // read. Stopping here would leave this task in place, and
+                // nothing would ask again for as long as the connection lasts.
+                if self.connectionState == .connected, let version = await self.readMacOSVersion() {
+                    guard !Task.isCancelled else { return }
                     connectionLog("Mac is running macOS \(version.major).\(version.minor)")
                     self.macOSVersion = version
                     self.macOSVersionHost = host
                     return
                 }
+                guard !Task.isCancelled else { return }
                 try? await Task.sleep(for: .seconds(1))
             }
             guard !Task.isCancelled else { return }

@@ -67,7 +67,7 @@ struct PermissionsHelpSheet: View {
 
 /// Why the Mac's settings name sshd-keygen-wrapper and not Control.
 struct LauncherNameExplainer: View {
-    static let text = Text("Because Control only lives on your phone, your Mac can’t set specific permission for it. **sshd-keygen-wrapper** is the built-in macOS process that Control uses to send commands to your Mac, so that’s what needs permissions enabled.")
+    static let text = Text("Control isn’t installed on your Mac, so macOS can't set permissions for it. **sshd-keygen-wrapper** is the built-in macOS process that Remote Login uses for external connections, so that’s what needs permissions enabled.")
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {

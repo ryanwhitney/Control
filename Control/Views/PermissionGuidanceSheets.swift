@@ -71,9 +71,15 @@ struct FullControlPermissionSheet: View {
     let refresh: @MainActor (_ filingRequest: Bool) async -> Void
 
     @State private var hasContinued = false
+    /// Those steps begin by removing Control from the list, after which the
+    /// Mac no longer reports "certain apps". They stay up regardless, so the
+    /// list doesn't change under someone partway down it.
+    @State private var hasShownLimitedSteps = false
     @Environment(\.dismiss) private var dismiss
 
     private var copy: FullControlCopy { FullControlCopy(platforms: platforms) }
+
+    private var showsLimitedSteps: Bool { isLimited || hasShownLimitedSteps }
 
     private var declineAction: HelpSheetAction? {
         guard let onDecline else { return nil }
@@ -87,15 +93,20 @@ struct FullControlPermissionSheet: View {
         Group {
             if hasContinued {
                 HelpSheet(
-                    title: isLimited ? FullControlCopy.limitedTitle : FullControlCopy.stepsTitle,
-                    subtitle: isLimited ? copy.limitedSubtitle : FullControlCopy.stepsSubtitle,
+                    title: showsLimitedSteps ? FullControlCopy.limitedTitle : FullControlCopy.stepsTitle,
+                    subtitle: showsLimitedSteps ? copy.limitedSubtitle : copy.stepsSubtitle,
                     mail: ProtectionOverrideCopy.mail,
                     detents: [.large],
                     secondaryAction: declineAction,
                     footnote: FullControlCopy.waiting,
                     footnoteShowsActivity: true
                 ) {
-                    HelpSheetSteps(steps: isLimited ? copy.limitedSteps : copy.steps)
+                    HelpSheetSteps(steps: showsLimitedSteps ? copy.limitedSteps : copy.steps)
+                }
+                .onChange(of: isLimited, initial: true) { _, isLimited in
+                    if isLimited {
+                        hasShownLimitedSteps = true
+                    }
                 }
             } else {
                 HelpSheet(
@@ -162,9 +173,11 @@ private struct FullControlWarningSections: View {
                     VStack(alignment: .leading, spacing: 3) {
                         Text(fact.headline)
                             .fontWeight(.semibold)
-                        Text(fact.detail)
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
+                        if !fact.detail.isEmpty {
+                            Text(fact.detail)
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                        }
                     }
                 }
                 .padding(.vertical, 6)

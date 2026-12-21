@@ -175,6 +175,14 @@ struct PermissionsView: View, SSHConnectedView {
                     await recheckFullControl(request.platformIds)
                 }
             )
+            .onDisappear {
+                // Closed by hand, perhaps the moment the last step was done
+                // and before the next read. Nothing else here would read
+                // these apps again.
+                let pending = platformsNeedingSetUp.map(\.id).filter(request.platformIds.contains)
+                guard !pending.isEmpty else { return }
+                Task { await recheckFullControl(pending) }
+            }
         }
     }
 

@@ -138,7 +138,7 @@ struct FullControlCopy {
     // MARK: Steps
 
     static let stepsTitle = "Enable System & App Protection Override for Control"
-    static let stepsSubtitle = Text("Required for Keyboard controls.")
+    var stepsSubtitle: Text { Text("Required for \(nameList) controls.") }
 
     /// The dialog's default button is the one that can't work here.
     private var overrideStep: HelpSheetStep {

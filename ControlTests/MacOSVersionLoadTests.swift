@@ -89,6 +89,27 @@ struct MacOSVersionLoadTests {
         #expect(rig.manager.macOSVersion == MacOSVersion(major: 27, minor: 4))
     }
 
+    /// A heartbeat can take the connection into recovery and back without a
+    /// new connect, so nothing else would start the read again.
+    @Test func aRecoveringConnectionIsWaitedOut() async throws {
+        let rig = Rig()
+        rig.reply = "not a version"
+        try await rig.connect(to: "mac.local")
+        try await Task.sleep(for: .milliseconds(200))
+        #expect(rig.versionRequests == 1)
+
+        // The retry, a second after the first read, finds this.
+        rig.manager.connectionState = .recovering
+        try await Task.sleep(for: .milliseconds(1100))
+        rig.transports.last?.responder = { _, _ in .success("27.3") }
+        rig.manager.connectionState = .connected
+
+        for _ in 0..<400 where rig.manager.macOSVersion == nil {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(rig.manager.macOSVersion == MacOSVersion(major: 27, minor: 3))
+    }
+
     @Test func anotherMacStartsUnknown() async throws {
         let rig = Rig()
         try await rig.connect(to: "new-mac.local")

@@ -11,7 +11,7 @@ struct KeyboardApp: AppPlatform {
     let id = "keyboard"
     let name = "Keyboard"
     /// The one platform whose name alone doesn't say what it drives.
-    let listDescription: String? = "Works with whatever app is open on your Mac."
+    let listDescription: String? = "Acts like an external keyboard to control any app."
     let defaultEnabled = true
     let controlStyle: ControlStyle = .keyPad
     // Deliberately NOT `checksStatusOnlyWhenVisible`: that's for reads that

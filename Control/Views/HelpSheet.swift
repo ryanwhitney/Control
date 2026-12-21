@@ -306,8 +306,11 @@ private struct HelpSheetStepRow: View {
             Text("\(number).")
                 .frame(minWidth: 16, alignment: .leading)
                 .foregroundStyle(.secondary)
+                // Read as part of the instruction below.
+                .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 4) {
                 step.text
+                    .accessibilityLabel(Text("\(number). ") + step.text)
                 if let detail = step.detail {
                     detail
                         .font(.subheadline)
@@ -339,7 +342,8 @@ private struct HelpSheetStepRow: View {
             }
         }
         .padding(.vertical, 6)
-        // One instruction, not a stray number.
-        .accessibilityElement(children: .combine)
+        // One instruction where it can be. A link has to stay its own
+        // element: a button folded into a combined one can't be activated.
+        .accessibilityElement(children: step.explanation == nil ? .combine : .contain)
     }
 }
