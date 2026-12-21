@@ -6,9 +6,11 @@ struct SoftKeyboardIntroSheet: View {
     var body: some View {
         HelpSheet(
             title: "Heads up: your Mac may adjust what you type",
-            subtitle: "Here’s how this works:",
-            mailSubject: "📱 Keyboard typing help/question",
-            mailBody: "Let me know what’s happening above and I’ll get back to you as soon as possible.",
+            subtitle: Text("Here’s how this works:"),
+            mail: HelpSheetMail(
+                subject: "📱 Keyboard typing help/question",
+                body: "Let me know what’s happening above and I’ll get back to you as soon as possible."
+            ),
             // Too long to open at `.medium`.
             detents: [.large]
         ) {

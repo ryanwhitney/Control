@@ -18,13 +18,11 @@ struct MacOSVersion: Comparable {
     init?(scriptOutput: String) {
         let trimmed = scriptOutput.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(["\""]))
         let parts = trimmed.split(separator: ".", omittingEmptySubsequences: false)
-        guard (1...3).contains(parts.count) else { return nil }
-        var numbers: [Int] = []
-        for part in parts {
-            guard !part.isEmpty, part.allSatisfy(\.isASCII), part.allSatisfy(\.isNumber),
-                  let number = Int(part) else { return nil }
-            numbers.append(number)
+        // Digits only: `Int` alone would take a sign.
+        let numbers = parts.compactMap { part in
+            part.allSatisfy { $0.isASCII && $0.isNumber } ? Int(part) : nil
         }
+        guard (1...3).contains(parts.count), numbers.count == parts.count else { return nil }
         self.init(
             major: numbers[0],
             minor: numbers.count > 1 ? numbers[1] : 0,

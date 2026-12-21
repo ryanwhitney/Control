@@ -176,9 +176,8 @@ struct PermissionsView: View, SSHConnectedView {
                 }
             )
             .onDisappear {
-                // Closed by hand, perhaps the moment the last step was done
-                // and before the next read. Nothing else here would read
-                // these apps again.
+                // Closed by hand, perhaps between the last step and the
+                // next read. Nothing else here reads these apps again.
                 let pending = platformsNeedingSetUp.map(\.id).filter(request.platformIds.contains)
                 guard !pending.isEmpty else { return }
                 Task { await recheckFullControl(pending) }
@@ -385,17 +384,13 @@ struct PermissionsView: View, SSHConnectedView {
             .map { $0.name }
     }
 
-    private var usesProtectionOverride: Bool {
-        connectionManager.macOSVersion?.usesProtectionOverride == true
-    }
-
     private func marksFullControl(_ platform: any AppPlatform) -> Bool {
-        usesProtectionOverride && platform.assistiveAccessNeed.isAllApps
+        platform.assistiveAccessNeed.isAllApps && connectionManager.macOSVersion?.usesProtectionOverride == true
     }
 
     /// True when the check found this app short of the full-control
-    /// permission, which is set up with a warning to read and a way to back
-    /// out. Not an error to fix, so the row doesn't show one.
+    /// permission. That's a choice to make, not an error to fix, so the row
+    /// offers Set Up in place of a failure.
     private func needsFullControlSetUp(_ platform: any AppPlatform) -> Bool {
         guard case .failed(.some(let kind)) = state(of: platform.id) else { return false }
         return PermissionGuidance.resolve(
@@ -438,30 +433,29 @@ struct PermissionsView: View, SSHConnectedView {
         declined = nowDeclined
     }
 
-    /// One quiet read per app while the instructions are open: no `checking`
-    /// flash under the sheet, and no retries, since the next read is seconds
-    /// away. Closes the instructions once nothing needs them.
+    /// Reads the apps the instructions are for, and closes the instructions
+    /// once none of them needs the permission.
     private func recheckFullControl(_ platformIds: [String]) async {
-        for platformId in platformIds {
-            guard let platform = PlatformRegistry.allPlatforms.first(where: { $0.id == platformId }),
-                  case .success(let output) = await runIsolated(platform.fetchState(), description: "\(platform.name): fetch status (waiting)")
-            else { continue }
-            permissionStates[platformId] = PlatformPermissionState(statusOutput: output)
+        let waiting = PlatformRegistry.allPlatforms.filter { platformIds.contains($0.id) }
+        for platform in waiting {
+            await readQuietly(platform)
         }
-        let stillNeeded = PlatformRegistry.allPlatforms.contains {
-            platformIds.contains($0.id) && needsFullControlSetUp($0)
-        }
-        guard !stillNeeded else { return }
+        guard !waiting.contains(where: { needsFullControlSetUp($0) }) else { return }
         fullControlSetUp = nil
 
         // The override covers every app, so it has also settled any row that
         // was waiting on key presses for its own.
         for platform in PlatformRegistry.allPlatforms where platformsInPass.contains(platform.id) && !platformIds.contains(platform.id) {
-            guard case .failed(.some(let kind)) = state(of: platform.id), kind.isAssistiveAccess,
-                  case .success(let output) = await runIsolated(platform.fetchState(), description: "\(platform.name): fetch status (after override)")
-            else { continue }
-            permissionStates[platform.id] = PlatformPermissionState(statusOutput: output)
+            guard case .failed(.some(let kind)) = state(of: platform.id), kind.isAssistiveAccess else { continue }
+            await readQuietly(platform)
         }
+    }
+
+    /// One status read with no `checking` flash under an open sheet and no
+    /// retries. A read that fails leaves the row as it was.
+    private func readQuietly(_ platform: any AppPlatform) async {
+        guard case .success(let output) = await runIsolated(platform.fetchState(), description: "\(platform.name): fetch status (quiet)") else { return }
+        permissionStates[platform.id] = PlatformPermissionState(statusOutput: output)
     }
 
     private func runIsolated(_ script: String, description: String) async -> Result<String, Error> {
@@ -535,7 +529,7 @@ struct PermissionsView: View, SSHConnectedView {
             .disabled(isChecking || allPermissionsGranted || connectionManager.connectionState != .connected)
             .opacity(connectionManager.connectionState == .connected ? 1 : 0.5)
             .accessibilityHint(offersSetUp ? "Shows how to set this up on your Mac" : isChecking ? "Currently checking permissions" : allPermissionsGranted ? "All permissions already granted" : "Check app permissions on your Mac")
-            // The dialogs it describes have been and gone by then.
+            // By then the dialogs this describes have already appeared.
             if !offersSetUp {
                 // One button, so "Learn why" isn't a sliver of a tap target.
                 Button {

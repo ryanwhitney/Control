@@ -350,9 +350,8 @@ class AppController: ObservableObject {
         }
     }
 
-    /// Files the request for assistive access with macOS. On 27.3 that is what
-    /// lists the SSH launcher under Recently Requested, where the instructions
-    /// send people. The control screen's own status read only ever checks.
+    /// Runs `AssistiveAccessScript.request` as a command of its own: the
+    /// control screen's status read only ever checks.
     func requestAssistiveAccess() async {
         _ = await executeCommand(
             AssistiveAccessScript.request,

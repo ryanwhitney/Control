@@ -1,8 +1,7 @@
 import SwiftUI
 
 // The wording for the macOS 27.3 permission screens, kept together so it can
-// be read and revised as one piece. The sheets and rows take their text from
-// here and hold none of their own.
+// be read and revised as one piece.
 
 /// What both sets of instructions share.
 enum ProtectionOverrideCopy {

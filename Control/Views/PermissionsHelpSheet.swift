@@ -54,9 +54,11 @@ struct PermissionsHelpSheet: View {
     var body: some View {
         HelpSheet(
             title: title,
-            subtitle: explanation,
-            mailSubject: mailSubject,
-            mailBody: "Let me know what’s happening above and I’ll get back to you as soon as possible. If you’re able to, please also let me know what app you’re trying to control."
+            subtitle: Text(explanation),
+            mail: HelpSheetMail(
+                subject: mailSubject,
+                body: "Let me know what’s happening above and I’ll get back to you as soon as possible. If you’re able to, please also let me know what app you’re trying to control."
+            )
         ) {
             HelpSheetSteps(steps: steps)
         } explainer: {

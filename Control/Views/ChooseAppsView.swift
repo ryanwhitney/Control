@@ -164,8 +164,8 @@ struct ChooseAppsView: View, SSHConnectedView {
             .frame(maxWidth:.infinity)
             .multilineTextAlignment(.center)
             .background(GeometryReader {
-                // Darker behind the title than a straight fade, so rows
-                // scrolling under it stay out of its way.
+                // Holds dark behind the title, so rows scrolling under it
+                // stay out of its way.
                 LinearGradient(
                     stops: [
                         .init(color: .black, location: 0),
@@ -177,8 +177,8 @@ struct ChooseAppsView: View, SSHConnectedView {
                     startPoint: .top,
                     endPoint: .bottom
                 )
-                    .padding(.bottom, -35)
-                    .preference(key: HeaderSizePreferenceKey.self, value: $0.size.height)
+                .padding(.bottom, -35)
+                .preference(key: HeaderSizePreferenceKey.self, value: $0.size.height)
             })
             .onPreferenceChange(HeaderSizePreferenceKey.self) { value in
                 self.headerHeight = value

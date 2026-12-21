@@ -33,9 +33,11 @@ struct LoginUsernameHelpSheet: View {
     var body: some View {
         HelpSheet(
             title: "What’s my macOS username?",
-            subtitle: "This is surprisingly difficult to find. Here are a few ways to figure it out:",
-            mailSubject: "📱 macOS username help/question",
-            mailBody: "Let me know what’s happening above and I’ll get back to you as soon as possible.",
+            subtitle: Text("This is surprisingly difficult to find. Here are a few ways to figure it out:"),
+            mail: HelpSheetMail(
+                subject: "📱 macOS username help/question",
+                body: "Let me know what’s happening above and I’ll get back to you as soon as possible."
+            ),
             // Three sections of steps: too long to open at `.medium`.
             detents: [.large]
         ) {

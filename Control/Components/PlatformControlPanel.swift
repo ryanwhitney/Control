@@ -14,8 +14,7 @@ struct PlatformControl: View {
     let selectedName: String
     let onSelectPage: (Int) -> Void
     let titleFocus: AccessibilityFocusState<String?>.Binding
-    /// The connected Mac's, which decides the instructions "How to fix this"
-    /// opens.
+    /// The connected Mac's, which decides what "How to fix this" opens.
     var macOSVersion: MacOSVersion?
     /// Turns the given apps off for this Mac, for someone who would rather not
     /// grant the full-control permission.
@@ -86,8 +85,6 @@ struct PlatformControl: View {
         return "\(position), \(selectedName)"
     }
 
-    /// The enabled apps that share the full-control permission: explained, set
-    /// up, and turned off together.
     private var fullControlPlatforms: [any AppPlatform] {
         controller.platforms.needingFullControl
     }
@@ -306,7 +303,7 @@ struct PlatformControl: View {
             )
         }
         .onChange(of: state.permissionKind) { _, newKind in
-            // Those instructions wait on the Mac, and this is it answering.
+            // The full-control steps wait on the Mac, and this is its answer.
             if newKind == nil, let openedKind = permissionHelpKind, guidance(for: openedKind) == .fullControl {
                 permissionHelpKind = nil
             }

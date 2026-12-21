@@ -10,6 +10,8 @@ import Foundation
 struct PermissionGuidanceTests {
     private let before = MacOSVersion(major: 27, minor: 2)
     private let after = MacOSVersion(major: 27, minor: 3)
+    /// Keyboard's.
+    private let everyApp = AssistiveAccessNeed.allApps(device: "keyboard", sends: "key presses")
 
     // MARK: - macOS version
 
@@ -49,23 +51,23 @@ struct PermissionGuidanceTests {
     // MARK: - Which instructions
 
     @Test func earlierMacsKeepTheEarlierSteps() {
-        for need in [AssistiveAccessNeed.allApps(device: "keyboard", sends: "key presses"), .ownApp, .none] {
+        for need in [everyApp, .ownApp, .none] {
             #expect(PermissionGuidance.resolve(kind: .accessibility, need: need, macOSVersion: before) == .steps(.accessibility))
         }
     }
 
     /// The version read can fail or still be on its way.
     @Test func anUnknownVersionKeepsTheEarlierSteps() {
-        #expect(PermissionGuidance.resolve(kind: .accessibility, need: .allApps(device: "keyboard", sends: "key presses"), macOSVersion: nil) == .steps(.accessibility))
+        #expect(PermissionGuidance.resolve(kind: .accessibility, need: everyApp, macOSVersion: nil) == .steps(.accessibility))
     }
 
     @Test func automationIsTheSameOnEveryVersion() {
-        #expect(PermissionGuidance.resolve(kind: .automation, need: .allApps(device: "keyboard", sends: "key presses"), macOSVersion: after) == .steps(.automation))
+        #expect(PermissionGuidance.resolve(kind: .automation, need: everyApp, macOSVersion: after) == .steps(.automation))
     }
 
     @Test func newerMacsSplitByHowFarTheKeysReach() {
-        #expect(PermissionGuidance.resolve(kind: .accessibility, need: .allApps(device: "keyboard", sends: "key presses"), macOSVersion: after) == .fullControl)
-        #expect(PermissionGuidance.resolve(kind: .accessibilityLimited, need: .allApps(device: "keyboard", sends: "key presses"), macOSVersion: after) == .fullControl)
+        #expect(PermissionGuidance.resolve(kind: .accessibility, need: everyApp, macOSVersion: after) == .fullControl)
+        #expect(PermissionGuidance.resolve(kind: .accessibilityLimited, need: everyApp, macOSVersion: after) == .fullControl)
         #expect(PermissionGuidance.resolve(kind: .accessibility, need: .ownApp, macOSVersion: after) == .ownApp)
     }
 
@@ -74,13 +76,7 @@ struct PermissionGuidanceTests {
     /// app, and nothing else sends a key.
     @Test func platformsDeclareTheirReach() {
         let needs = Dictionary(uniqueKeysWithValues: PlatformRegistry.allPlatforms.map { ($0.id, $0.assistiveAccessNeed) })
-        #expect(needs["keyboard"] == .allApps(device: "keyboard", sends: "key presses"))
-        #expect(needs["tv"] == .ownApp)
-        #expect(needs["iina"] == .ownApp)
-        #expect(needs["mpv"] == .ownApp)
-        for id in ["music", "spotify", "quicktime", "vlc", "safari"] {
-            #expect(needs[id] == AssistiveAccessNeed.none, "\(id)")
-        }
+        #expect(needs.filter { $0.value != AssistiveAccessNeed.none } == ["keyboard": everyApp, "tv": .ownApp, "iina": .ownApp, "mpv": .ownApp])
         #expect(PlatformRegistry.allPlatforms.needingFullControl.map(\.id) == ["keyboard"])
     }
 

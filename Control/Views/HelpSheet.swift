@@ -52,27 +52,6 @@ struct HelpSheet<Content: View, Explainer: View>: View {
         self.explainer = explainer()
     }
 
-    init(
-        title: String,
-        subtitle: String,
-        mailSubject: String,
-        mailBody: String,
-        detents: Set<PresentationDetent> = [.medium, .large],
-        ctaText: String = "OK",
-        @ViewBuilder content: () -> Content,
-        @ViewBuilder explainer: () -> Explainer
-    ) {
-        self.init(
-            title: title,
-            subtitle: Text(subtitle),
-            mail: HelpSheetMail(subject: mailSubject, body: mailBody),
-            detents: detents,
-            ctaText: ctaText,
-            content: content,
-            explainer: explainer
-        )
-    }
-
     var body: some View {
         VStack(spacing: 0) {
             List {
@@ -203,27 +182,6 @@ struct HelpSheetAction {
 extension HelpSheet where Explainer == EmptyView {
     init(
         title: String,
-        subtitle: String,
-        mailSubject: String,
-        mailBody: String,
-        detents: Set<PresentationDetent> = [.medium, .large],
-        ctaText: String = "OK",
-        @ViewBuilder content: () -> Content
-    ) {
-        self.init(
-            title: title,
-            subtitle: subtitle,
-            mailSubject: mailSubject,
-            mailBody: mailBody,
-            detents: detents,
-            ctaText: ctaText,
-            content: content,
-            explainer: { EmptyView() }
-        )
-    }
-
-    init(
-        title: String,
         subtitle: Text,
         mail: HelpSheetMail?,
         detents: Set<PresentationDetent> = [.medium, .large],
@@ -306,11 +264,8 @@ private struct HelpSheetStepRow: View {
             Text("\(number).")
                 .frame(minWidth: 16, alignment: .leading)
                 .foregroundStyle(.secondary)
-                // Read as part of the instruction below.
-                .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 4) {
                 step.text
-                    .accessibilityLabel(Text("\(number). ") + step.text)
                 if let detail = step.detail {
                     detail
                         .font(.subheadline)
@@ -342,8 +297,8 @@ private struct HelpSheetStepRow: View {
             }
         }
         .padding(.vertical, 6)
-        // One instruction where it can be. A link has to stay its own
-        // element: a button folded into a combined one can't be activated.
+        // A button folded into a combined element can't be activated, so a
+        // step with a link keeps its parts separate.
         .accessibilityElement(children: step.explanation == nil ? .combine : .contain)
     }
 }

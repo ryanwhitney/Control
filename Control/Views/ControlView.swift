@@ -515,8 +515,6 @@ struct ControlView: View, SSHConnectedView {
 
 
 
-    /// Turns apps off for this Mac from the control screen, where Manage Apps
-    /// would otherwise be the only way.
     private func stopUsing(_ platformIds: Set<String>) {
         // An empty saved list means the defaults are showing.
         var remaining = enabledPlatforms.isEmpty ? Set(appController.platforms.map(\.id)) : enabledPlatforms

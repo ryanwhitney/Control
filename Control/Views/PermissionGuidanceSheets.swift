@@ -31,7 +31,7 @@ struct PermissionGuidanceSheet: View {
             PermissionsHelpSheet(kind: kind)
         case .ownApp:
             OwnAppPermissionSheet(platform: platform)
-                // Step 2 picks Control from Recently Requested.
+                // Step 2 depends on the request having been filed.
                 .task { await refresh(true) }
         case .fullControl:
             FullControlPermissionSheet(
@@ -71,9 +71,9 @@ struct FullControlPermissionSheet: View {
     let refresh: @MainActor (_ filingRequest: Bool) async -> Void
 
     @State private var hasContinued = false
-    /// Those steps begin by removing Control from the list, after which the
-    /// Mac no longer reports "certain apps". They stay up regardless, so the
-    /// list doesn't change under someone partway down it.
+    /// Latches `isLimited`, which goes false partway down its own steps: they
+    /// begin by removing Control from the Mac's list. Without this the steps
+    /// would change under the person following them.
     @State private var hasShownLimitedSteps = false
     @Environment(\.dismiss) private var dismiss
 

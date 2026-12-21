@@ -1,15 +1,13 @@
 import Foundation
 
 /// How far a platform's key presses or pointer events have to reach. macOS 27.3
-/// grants the two separately: a list of apps, or the whole Mac behind a warning.
+/// grants each reach separately: a list of apps, or the whole Mac behind a warning.
 enum AssistiveAccessNeed: Equatable {
     case none
     /// Keys go only to the platform's own app.
     case ownApp
-    /// Events go to whatever is in front. The two strings are for the
-    /// explanation: `device` is what Control stands in for ("works like an
-    /// external keyboard"), and `sends` completes "Control uses it only for
-    /// your …".
+    /// Events go to whatever is in front. The strings fill in the explanation:
+    /// "works like an external `device`", "uses it only for your `sends`".
     case allApps(device: String, sends: String)
 
     var isAllApps: Bool {
@@ -31,18 +29,18 @@ enum AssistiveAccessScript {
     /// `errAEAccessNotAllowed`, here meaning the grant doesn't cover that app.
     private static let notAllowedErrorNumber = -1719
 
-    /// Lines for inside a System Events tell, after the trust check: that check
-    /// passes for an app-only grant too. Finder stands in for "an app nobody
-    /// would have listed", and only its refusal counts. Any other failure, a
-    /// missing Finder included, says nothing about the grant, except the
-    /// caller's `rethrowing` error, which is let back out for it to report.
-    static func limitedGrantCheck(rethrowing errorNumber: Int) -> [String] {
+    /// Lines for inside a System Events tell, after the trust check, which an
+    /// app-only grant also passes. Finder stands in for an app nobody would
+    /// have listed, and only its refusal counts: any other failure, a missing
+    /// Finder included, says nothing about the grant. The caller's `rethrown`
+    /// error is let back out for it to report.
+    static func limitedGrantCheck(rethrowing rethrown: Int) -> [String] {
         [
             "try",
             "    count windows of process \"Finder\"",
             "on error errorMessage number errorNumber",
             "    if errorNumber is \(notAllowedErrorNumber) then return \"\(ScriptTokens.accessibilityLimited)\"",
-            "    if errorNumber is \(errorNumber) then error errorMessage number errorNumber",
+            "    if errorNumber is \(rethrown) then error errorMessage number errorNumber",
             "end try",
         ]
     }
@@ -68,7 +66,6 @@ enum PermissionGuidance: Equatable {
 }
 
 extension Collection where Element == any AppPlatform {
-    /// The platforms that share the full-control permission, in list order.
     var needingFullControl: [any AppPlatform] {
         filter { $0.assistiveAccessNeed.isAllApps }
     }

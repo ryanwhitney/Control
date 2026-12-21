@@ -575,20 +575,18 @@ class SSHConnectionManager: ObservableObject, SSHClientProtocol {
         }
     }
     
-    /// Asks the connected Mac for its macOS version, once per connection. The
-    /// screens that guide people through permissions differ by version, and
-    /// showing one Mac another version's steps is worse than showing none.
+    /// Asks the connected Mac for its macOS version, once per connection.
     func loadMacOSVersionIfNeeded() {
         guard macOSVersionLoad == nil, connectionState == .connected,
               let host = currentCredentials?.host else { return }
         macOSVersionLoad = Task { [weak self] in
-            // The Compatibility transport's first command on a fresh
+            // Retried: the Compatibility transport's first command on a fresh
             // connection can fail outright.
             for _ in 0..<3 {
                 guard let self, !Task.isCancelled else { return }
-                // A connection that is recovering is waited out like a failed
-                // read. Stopping here would leave this task in place, and
-                // nothing would ask again for as long as the connection lasts.
+                // A recovering connection is waited out like a failed read.
+                // Returning would leave this task set, and nothing asks again
+                // until the next connect.
                 if self.connectionState == .connected, let version = await self.readMacOSVersion() {
                     guard !Task.isCancelled else { return }
                     connectionLog("Mac is running macOS \(version.major).\(version.minor)")
@@ -596,7 +594,6 @@ class SSHConnectionManager: ObservableObject, SSHClientProtocol {
                     self.macOSVersionHost = host
                     return
                 }
-                guard !Task.isCancelled else { return }
                 try? await Task.sleep(for: .seconds(1))
             }
             guard !Task.isCancelled else { return }
