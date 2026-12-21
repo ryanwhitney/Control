@@ -85,16 +85,42 @@ struct FullControlCopy {
     /// macOS's own words, from the dialog in step 3.
     static let warningQuote = "“Your Mac will not be able to keep your data private and secure if you allow this app to override system protections.”"
 
-    /// What to know before deciding, one plain statement to a row.
-    func facts(mentioningRest: Bool) -> [String] {
+    struct Fact: Hashable {
+        let symbol: String
+        let headline: String
+        let detail: String
+    }
+
+    /// What to know before deciding: a line to scan, then the sentence behind it.
+    func facts(mentioningRest: Bool) -> [Fact] {
         var facts = [
-            "The warning is accurate. macOS only allows full \(deviceList) control with a permission that covers your whole Mac.",
-            "Control uses it only for your \(Self.list(sends)). Control is open-source, which means anyone can see and review its code, but you’re still choosing to trust this app with a powerful permission.",
-            "Any other apps that you connect to your Mac through Remote Login can use this permission too.",
-            "If enabled, you can disable the permission at any time in System Settings.",
+            Fact(
+                symbol: "desktopcomputer",
+                headline: "The warning is accurate",
+                detail: "macOS only allows full \(deviceList) control with a permission that covers your whole Mac."
+            ),
+            Fact(
+                symbol: "hand.rays.fill",
+                headline: "Control uses it only for your \(Self.list(sends))",
+                detail: "Control is open source, so anyone can review its code. You’re still choosing to trust it with a powerful permission."
+            ),
+            Fact(
+                symbol: "network",
+                headline: "Other apps can use it too",
+                detail: "Any other app you connect to your Mac through Remote Login gets this permission as well."
+            ),
+            Fact(
+                symbol: "gearshape",
+                headline: "You can disable it at any time",
+                detail: ""
+            ),
         ]
         if mentioningRest {
-            facts.append("If you don’t want to enable this, you can still use Control with specific apps and system-level volume controls.")
+            facts.append(Fact(
+                symbol: "checkmark.circle",
+                headline: "It’s optional",
+                detail: "Without it, you can still use Control with specific apps and system volume."
+            ))
         }
         return facts
     }
@@ -111,8 +137,8 @@ struct FullControlCopy {
 
     // MARK: Steps
 
-    static let stepsTitle = "Enable a System & App Protection Override for Control"
-    static let stepsSubtitle = Text("Only needed if you want to use Keyboard controls.")
+    static let stepsTitle = "Enable System & App Protection Override for Control"
+    static let stepsSubtitle = Text("Required for Keyboard controls.")
 
     /// The dialog's default button is the one that can't work here.
     private var overrideStep: HelpSheetStep {

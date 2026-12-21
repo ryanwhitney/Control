@@ -118,9 +118,9 @@ struct PermissionGuidanceTests {
     /// only list what the apps in play actually send.
     @Test func theAssuranceClaimsOnlyWhatIsSent() {
         #expect(FullControlCopy(platforms: [KeyboardApp()]).facts(mentioningRest: false)
-            .contains { $0.hasPrefix("Control uses it only for your key presses. ") })
+            .contains { $0.headline == "Control uses it only for your key presses" })
         #expect(FullControlCopy(platforms: [KeyboardApp(), PointerApp()]).facts(mentioningRest: false)
-            .contains { $0.hasPrefix("Control uses it only for your key presses and pointer movement. ") })
+            .contains { $0.headline == "Control uses it only for your key presses and pointer movement" })
     }
 
     @Test func ownAppStepsNameTheApp() {

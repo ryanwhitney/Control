@@ -135,20 +135,40 @@ private struct FullControlWarningSections: View {
 
     var body: some View {
         Section {
-            VStack(alignment: .leading, spacing: 6) {
-                Text(FullControlCopy.warningLead)
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                Text(FullControlCopy.warningQuote)
+            HStack(alignment: .top, spacing: 12) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.orange)
+                    .frame(width: 28)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(FullControlCopy.warningLead)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                    Text(FullControlCopy.warningQuote)
+                }
             }
             .padding(.vertical, 4)
             .accessibilityElement(children: .combine)
         }
+        .listRowBackground(Color.orange.opacity(0.14))
 
         Section {
             ForEach(copy.facts(mentioningRest: mentionsRest), id: \.self) { fact in
-                Text(fact)
-                    .padding(.vertical, 6)
+                HStack(alignment: .top, spacing: 12) {
+                    Image(systemName: fact.symbol)
+                        .foregroundStyle(.tint)
+                        .frame(width: 28)
+                        .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(fact.headline)
+                            .fontWeight(.semibold)
+                        Text(fact.detail)
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(.vertical, 6)
+                .accessibilityElement(children: .combine)
             }
         }
     }

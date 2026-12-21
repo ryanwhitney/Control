@@ -164,8 +164,20 @@ struct ChooseAppsView: View, SSHConnectedView {
             .frame(maxWidth:.infinity)
             .multilineTextAlignment(.center)
             .background(GeometryReader {
-                LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .bottom)
-                    .padding(.bottom, -30)
+                // Darker behind the title than a straight fade, so rows
+                // scrolling under it stay out of its way.
+                LinearGradient(
+                    stops: [
+                        .init(color: .black, location: 0),
+                        .init(color: .black, location: 0.3),
+                        .init(color: .black.opacity(0.85), location: 0.52),
+                        .init(color: .black.opacity(0.6), location: 0.72),
+                        .init(color: .clear, location: 1),
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                    .padding(.bottom, -35)
                     .preference(key: HeaderSizePreferenceKey.self, value: $0.size.height)
             })
             .onPreferenceChange(HeaderSizePreferenceKey.self) { value in
@@ -194,6 +206,7 @@ struct ChooseAppsView: View, SSHConnectedView {
 
                         if !fullControlPlatforms.isEmpty {
                             fullControlFootnote
+                                .padding(.top, 8)
                         }
                     }
                     .padding()
