@@ -7,8 +7,8 @@ struct KeyPadControl: View {
     /// Landscape: the utility strip pivots to a column beside the pad, which
     /// keeps its directionally-meaningful shape.
     let isCompact: Bool
-    /// Grows the portrait cap on iPad. 1 on phones, and unused in landscape,
-    /// which sizes caps to the granted height instead.
+    /// Grows the portrait cap and the glyphs where there's room for
+    /// iPad-sized controls. Landscape sizes its caps to the granted height.
     var sizeScale: CGFloat = 1
     /// False when paged away or under a sheet, which lowers the soft keyboard:
     /// its typing would otherwise reach the Mac from a page that isn't showing.
@@ -60,27 +60,49 @@ struct KeyPadControl: View {
                 .frame(width: proxy.size.width, height: proxy.size.height)
             }
         } else {
-            VStack(spacing: spacing) {
-                zoneGrid(layoutStore.layout.utility, capSize: portraitCapSize)
-                zoneGrid(layoutStore.layout.pad, capSize: portraitCapSize)
+            GeometryReader { proxy in
+                let capSize = stackedCapSize(in: proxy.size)
+                VStack(spacing: spacing) {
+                    zoneGrid(layoutStore.layout.utility, capSize: capSize)
+                    zoneGrid(layoutStore.layout.pad, capSize: capSize)
+                }
+                .frame(width: proxy.size.width, height: proxy.size.height)
             }
+            // No taller than its full-size pad, so portrait can centre a pad
+            // of real height; shorter when that is all the page has.
+            .frame(idealHeight: stackedHeight, maxHeight: stackedHeight)
         }
     }
 
-    /// Fixed, so portrait can centre a pad of real height. 84pt clears the volume
-    /// row on the smallest phones' four-row layout.
+    /// 84pt clears the volume row on the smallest phones' four-row layout.
     private var portraitCapSize: CGFloat { 84 * sizeScale }
 
-    /// The largest cap the granted space holds, clamped to 44–100pt (44 is the
-    /// tap-target minimum). Both axes are `count` caps with `count - 1` gaps.
+    private var stackedRows: CGFloat {
+        CGFloat(max(layoutStore.layout.utility.rowCount + layoutStore.layout.pad.rowCount, 1))
+    }
+
+    private var stackedHeight: CGFloat {
+        stackedRows * portraitCapSize + (stackedRows - 1) * spacing
+    }
+
+    private func stackedCapSize(in available: CGSize) -> CGFloat {
+        let columns = CGFloat(max(layoutStore.layout.utility.columns, layoutStore.layout.pad.columns, 1))
+        return min(largestCap(in: available, rows: stackedRows, columns: columns), portraitCapSize)
+    }
+
     private func compactCapSize(in available: CGSize) -> CGFloat {
         let pad = layoutStore.layout.pad
         let utilityCount = layoutStore.layout.utility.cells.count
         let rows = CGFloat(max(pad.rowCount, utilityCount, 1))
+        return min(largestCap(in: available, rows: rows, columns: CGFloat(pad.columns + 1)), 100)
+    }
+
+    /// The largest cap the space holds, no smaller than the 44pt tap-target
+    /// minimum. Both axes are `count` caps with `count - 1` gaps.
+    private func largestCap(in available: CGSize, rows: CGFloat, columns: CGFloat) -> CGFloat {
         let heightDriven = (available.height - (rows - 1) * spacing) / rows
-        let columns = CGFloat(pad.columns + 1)
         let widthDriven = (available.width - (columns - 1) * spacing) / columns
-        return min(max(44, min(heightDriven, widthDriven)), 100)
+        return max(44, min(heightDriven, widthDriven))
     }
 
     /// At its *stored* dimensions, so data from a version with wider zones
