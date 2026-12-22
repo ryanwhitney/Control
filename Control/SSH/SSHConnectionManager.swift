@@ -658,7 +658,20 @@ class SSHConnectionManager: ObservableObject, SSHClientProtocol {
         onLine: @escaping @Sendable (String) -> Void,
         onClose: @escaping @Sendable () -> Void
     ) -> PointerStreaming? {
-        client.openPointerStream(command: command, onLine: onLine, onClose: onClose)
+        lastActivityAt = Date()
+        // The stream never passes through here again, so it's wrapped: its
+        // writes are the user's activity and its lines the Mac's replies,
+        // which the heartbeat would otherwise never hear about and back off
+        // to its slowest in the middle of continuous use.
+        let stream = client.openPointerStream(
+            command: command,
+            onLine: { [weak self] line in
+                self?.noteCommandResponded()
+                onLine(line)
+            },
+            onClose: onClose
+        )
+        return stream.map { ActivityNotingStream(stream: $0, manager: self) }
     }
 
     nonisolated func executeCommandIsolated(_ command: String, description: String?, completion: @escaping (Result<String, Error>) -> Void) {
@@ -670,4 +683,22 @@ class SSHConnectionManager: ObservableObject, SSHClientProtocol {
             completion(result)
         }
     }
+}
+
+/// Counts a pointer stream's writes as activity; see `openPointerStream`.
+private final class ActivityNotingStream: PointerStreaming {
+    private let stream: PointerStreaming
+    private weak var manager: SSHConnectionManager?
+
+    init(stream: PointerStreaming, manager: SSHConnectionManager) {
+        self.stream = stream
+        self.manager = manager
+    }
+
+    func write(_ text: String) {
+        manager?.lastActivityAt = Date()
+        stream.write(text)
+    }
+
+    func close() { stream.close() }
 }

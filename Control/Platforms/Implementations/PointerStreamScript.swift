@@ -146,19 +146,20 @@ enum PointerStreamScript {
     """#
 
     /// `TP` and the replay loop, then the loop itself.
-    static var program: String {
-        (PointerScript.setupStatements + [replayProgram, "RP.start()"]).joined(separator: "\n")
-    }
+    static let program = (PointerScript.setupStatements + [replayProgram, "RP.start()"]).joined(separator: "\n")
 
     /// For an exec request, which sshd runs through the login shell: re-exec'd
     /// under bash as the interactive channels are (an exotic login shell
     /// mis-parses the rest), with the program as base64 so no quoting can
     /// break it, decoded in memory.
-    static var launchCommand: String {
+    ///
+    /// Built once: Compatibility asks for it with every touch, to be told
+    /// there's no stream.
+    static let launchCommand: String = {
         let encoded = Data(program.utf8).base64EncodedString()
         let inner = "exec /usr/bin/osascript -l JavaScript -e \"$(echo \(encoded) | /usr/bin/base64 -D)\""
         return "exec /bin/bash -c '\(inner)'"
-    }
+    }()
 
     // MARK: - Phone to Mac
 

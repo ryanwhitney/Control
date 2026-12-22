@@ -92,14 +92,38 @@ struct TrackpadGestureTests {
         _ = gestures.update(touches: [a], at: 0)
         #expect(gestures.update(touches: [], at: 0.08) == [.click(.left, count: 1)])
         _ = gestures.update(touches: [a], at: 0.2)
-        let started = gestures.update(touches: [CGPoint(x: 130, y: 100)], at: 0.25)
+        let started = gestures.update(touches: [CGPoint(x: 130, y: 100)], at: 0.35)
         #expect(started.first == .press)
         #expect(started.count == 2)
         #expect(gestures.isDragging)
-        let moved = gestures.update(touches: [CGPoint(x: 150, y: 100)], at: 0.3)
+        let moved = gestures.update(touches: [CGPoint(x: 150, y: 100)], at: 0.4)
         if case .move = moved.first {} else { Issue.record("expected a drag move, got \(moved)") }
-        #expect(gestures.update(touches: [], at: 0.4) == [.release])
+        #expect(gestures.update(touches: [], at: 0.5) == [.release])
         #expect(!gestures.isDragging)
+    }
+
+    /// Click, then straight off to somewhere else: the finger lands already
+    /// moving. That used to pick up whatever was under the pointer.
+    @Test func aFingerThatLandsMovingAfterATapOnlyPoints() {
+        var gestures = TrackpadGestures()
+        _ = gestures.update(touches: [a], at: 0)
+        _ = gestures.update(touches: [], at: 0.08)
+        _ = gestures.update(touches: [a], at: 0.2)
+        let ops = gestures.update(touches: [a.offset(dx: 30)], at: 0.25)
+        #expect(!ops.contains(.press))
+        if case .move = ops.first {} else { Issue.record("expected a move, got \(ops)") }
+        #expect(!gestures.isDragging)
+        #expect(gestures.update(touches: [], at: 0.5).isEmpty)
+    }
+
+    @Test func aTouchElsewhereAfterATapDoesNotDrag() {
+        var gestures = TrackpadGestures()
+        _ = gestures.update(touches: [a], at: 0)
+        _ = gestures.update(touches: [], at: 0.08)
+        let far = a.offset(dx: 120)
+        _ = gestures.update(touches: [far], at: 0.2)
+        let ops = gestures.update(touches: [far.offset(dx: 30)], at: 0.4)
+        #expect(!ops.contains(.press))
     }
 
     @Test func aDragDoesNotStartAfterTheWindow() {
@@ -116,7 +140,7 @@ struct TrackpadGestureTests {
         _ = gestures.update(touches: [a], at: 0)
         _ = gestures.update(touches: [], at: 0.08)
         _ = gestures.update(touches: [a], at: 0.2)
-        _ = gestures.update(touches: [CGPoint(x: 130, y: 100)], at: 0.25)
+        _ = gestures.update(touches: [CGPoint(x: 130, y: 100)], at: 0.35)
         #expect(gestures.cancel() == [.release])
         #expect(gestures.cancel().isEmpty)
     }
@@ -165,6 +189,109 @@ struct TrackpadGestureTests {
         #expect(gestures.update(touches: [a.offset(dy: 90)], at: 0.15).isEmpty)
     }
 
+    /// A thumb's tap often lasts 150 to 300 ms and rolls a few points on
+    /// the glass as it lands and lifts.
+    @Test func aSlowTapThatRollsStillClicks() {
+        var gestures = TrackpadGestures()
+        _ = gestures.update(touches: [a], at: 0)
+        #expect(gestures.update(touches: [a.offset(dx: 3)], at: 0.04).isEmpty)
+        #expect(gestures.update(touches: [a.offset(dx: 4)], at: 0.17).isEmpty)
+        #expect(gestures.update(touches: [], at: 0.18) == [.click(.left, count: 1)])
+    }
+
+    /// The first finger of a scroll is often already moving when the second
+    /// lands. Before this, the pair went on moving the pointer.
+    @Test func aSecondFingerJoiningAMovingOneScrolls() throws {
+        var gestures = TrackpadGestures()
+        _ = gestures.update(touches: [a], at: 0)
+        _ = gestures.update(touches: [a.offset(dy: 6)], at: 0.016)
+        let pointed = gestures.update(touches: [a.offset(dy: 12)], at: 0.033)
+        if case .move = pointed.first {} else { Issue.record("expected the first finger to point, got \(pointed)") }
+
+        #expect(gestures.update(touches: [a.offset(dy: 18), b.offset(dy: 18)], at: 0.04).isEmpty)
+        var ops: [PointerOp] = []
+        for step in 1...4 {
+            let dy = 18 + CGFloat(step) * 8
+            ops += gestures.update(touches: [a.offset(dy: dy), b.offset(dy: dy)], at: 0.04 + Double(step) / 60)
+        }
+        #expect(!ops.isEmpty)
+        var scrolled = 0.0
+        for op in ops {
+            guard case .scroll(_, let dy) = op else {
+                Issue.record("expected only scrolls, got \(op)")
+                continue
+            }
+            scrolled += dy
+        }
+        let gain = TrackpadGestures.Tuning().scrollGain
+        #expect(abs(scrolled - 32 * gain) < 0.001, "everything since the second finger landed")
+        // Lifting doesn't click, however quick the whole thing was.
+        #expect(gestures.update(touches: [], at: 0.12).allSatisfy { !$0.isClickForTest })
+    }
+
+    @Test func aSecondFingerThatOnlyBrushesLeavesThePointerPointing() {
+        var gestures = TrackpadGestures()
+        _ = gestures.update(touches: [a], at: 0)
+        _ = gestures.update(touches: [a.offset(dx: 20)], at: 0.05)
+        _ = gestures.update(touches: [a.offset(dx: 20), b], at: 0.1)
+        _ = gestures.update(touches: [a.offset(dx: 20)], at: 0.12)
+        let ops = gestures.update(touches: [a.offset(dx: 30)], at: 0.14)
+        if case .move = ops.first {} else { Issue.record("expected a move, got \(ops)") }
+    }
+
+    @Test func aSecondFingerDuringADragKeepsDragging() {
+        var gestures = TrackpadGestures()
+        _ = gestures.update(touches: [a], at: 0)
+        _ = gestures.update(touches: [], at: 0.08)
+        _ = gestures.update(touches: [a], at: 0.2)
+        _ = gestures.update(touches: [a.offset(dx: 30)], at: 0.35)
+        #expect(gestures.isDragging)
+        _ = gestures.update(touches: [a.offset(dx: 30), b], at: 0.4)
+        let ops = gestures.update(touches: [a.offset(dx: 50), b.offset(dx: 20)], at: 0.45)
+        if case .move = ops.first {} else { Issue.record("expected a drag move, got \(ops)") }
+        #expect(gestures.isDragging)
+    }
+
+    /// One finger of a scroll leaves the glass for a moment, or the screen
+    /// loses it. Before this, nothing scrolled until both had lifted.
+    @Test func aScrollResumesWhenTheLiftedFingerReturns() {
+        var gestures = TrackpadGestures()
+        _ = gestures.update(touches: [a, b], at: 0)
+        _ = gestures.update(touches: [a.offset(dy: 20), b.offset(dy: 20)], at: 0.05)
+        _ = gestures.update(touches: [a.offset(dy: 20)], at: 0.07)
+        #expect(gestures.update(touches: [a.offset(dy: 25), b.offset(dy: 25)], at: 0.09).isEmpty)
+        let ops = gestures.update(touches: [a.offset(dy: 35), b.offset(dy: 35)], at: 0.11)
+        #expect(ops == [.scroll(dx: 0, dy: 10 * TrackpadGestures.Tuning().scrollGain)])
+    }
+
+    private func flick(_ gestures: inout TrackpadGestures) -> Double {
+        _ = gestures.update(touches: [a, b], at: 0)
+        var time = 0.0
+        for step in 1...6 {
+            time += 0.016
+            let dy = CGFloat(step) * 20
+            _ = gestures.update(touches: [a.offset(dy: dy), b.offset(dy: dy)], at: time)
+        }
+        return time
+    }
+
+    /// Two fingers almost never lift in the same touch frame.
+    @Test func aFlickCoastsWhenTheFingersLiftApart() {
+        var gestures = TrackpadGestures()
+        let time = flick(&gestures)
+        #expect(gestures.update(touches: [a.offset(dy: 120)], at: time + 0.008).isEmpty)
+        #expect(gestures.update(touches: [], at: time + 0.03).isEmpty)
+        #expect(gestures.coastVelocity != nil)
+    }
+
+    @Test func aFingerLeftRestingAfterAScrollDoesNotCoast() {
+        var gestures = TrackpadGestures()
+        let time = flick(&gestures)
+        _ = gestures.update(touches: [a.offset(dy: 120)], at: time + 0.008)
+        _ = gestures.update(touches: [], at: time + 0.4)
+        #expect(gestures.coastVelocity == nil)
+    }
+
     @Test func aFlickCoastsAndSlowsToAStop() {
         var gestures = TrackpadGestures()
         _ = gestures.update(touches: [a, b], at: 0)
@@ -205,6 +332,26 @@ struct TrackpadGestureTests {
         #expect(gestures.coastVelocity != nil)
         _ = gestures.update(touches: [a], at: 0.1)
         #expect(gestures.coastVelocity == nil)
+    }
+}
+
+/// The surface shares the key pad's footprint, which gives up cap size on a
+/// short page rather than running under the volume row.
+@MainActor
+struct TrackpadSurfaceSizeTests {
+    @Test func aRoomyPageGetsTheFullSize() {
+        #expect(TrackpadControl.stackedSize(in: CGSize(width: 390, height: 600), scale: 1) == CGSize(width: 284, height: 384))
+        #expect(TrackpadControl.stackedSize(in: CGSize(width: 800, height: 900), scale: 1.4)
+            == CGSize(width: 3 * 84 * 1.4 + 32, height: 4 * 84 * 1.4 + 48))
+    }
+
+    @Test func aShortPageShrinksItInProportion() {
+        // (320 - 48) / 4 = 68pt caps.
+        #expect(TrackpadControl.stackedSize(in: CGSize(width: 390, height: 320), scale: 1) == CGSize(width: 3 * 68 + 32, height: 320))
+    }
+
+    @Test func itNeverGoesBelowTheKeyPadsSmallestCap() {
+        #expect(TrackpadControl.stackedSize(in: CGSize(width: 390, height: 100), scale: 1) == CGSize(width: 3 * 44 + 32, height: 4 * 44 + 48))
     }
 }
 
@@ -430,8 +577,109 @@ struct RemotePointerTests {
             pointer.pump()
             await settle()
         }
-        // Both batches went out before either failed; nothing goes after.
+        // Both batches went out before either failed. The release is then
+        // tried on its own a few times and no more.
+        #expect(recorder.scripts.count == 5)
+        #expect(recorder.scripts[2...].allSatisfy { $0.hasSuffix("TP.b(0)") })
+    }
+
+    /// The press's command is lost and the finger lifts. Restating the press
+    /// ahead of the release would click where nobody tapped.
+    @Test func aLostPressFollowedByItsReleaseDoesNotClick() async {
+        let recorder = Recorder()
+        recorder.replies = [.failure(SSHError.timeout)]
+        let clock = Clock()
+        let pointer = makePointer(clock)
+        pointer.send([.press, .move(dx: 5, dy: 0)], keepsState: true, via: recorder.run)
+        await settle()
+        clock.nextFrame()
+        pointer.send([.release], keepsState: true, via: recorder.run)
+        await settle()
         #expect(recorder.scripts.count == 2)
+        #expect(recorder.scripts[1].hasSuffix("\nTP.b(0)"), "got \(recorder.scripts[1].suffix(40))")
+    }
+
+    /// The finger has lifted, so no later command would carry the release.
+    @Test func aLostReleaseGoesAgainOnItsOwn() async {
+        let recorder = Recorder()
+        let clock = Clock()
+        let pointer = makePointer(clock)
+        pointer.send([.press], keepsState: true, via: recorder.run)
+        await settle()
+        recorder.replies = [.failure(SSHError.timeout)]
+        clock.nextFrame()
+        pointer.send([.release], keepsState: true, via: recorder.run)
+        await settle()
+        clock.nextFrame()
+        pointer.pump()
+        await settle()
+        #expect(recorder.scripts.count == 3)
+        #expect(recorder.scripts[2].hasSuffix("TP.b(0)"))
+        clock.nextFrame()
+        pointer.pump()
+        await settle()
+        #expect(recorder.scripts.count == 3, "it landed, so it isn't sent again")
+    }
+
+    /// Compatibility builds a fresh interpreter per command and sends one at
+    /// a time; the same recovery has to hold there.
+    @Test func aLostReleaseGoesAgainOnCompatibilityToo() async {
+        let recorder = Recorder()
+        let clock = Clock()
+        let pointer = makePointer(clock)
+        pointer.send([.press], keepsState: false, via: recorder.run)
+        await settle()
+        recorder.replies = [.failure(SSHError.timeout)]
+        clock.nextFrame()
+        pointer.send([.release], keepsState: false, via: recorder.run)
+        await settle()
+        clock.nextFrame()
+        pointer.pump()
+        await settle()
+        #expect(recorder.scripts.count == 3)
+        #expect(recorder.scripts[2].hasPrefix(PointerScript.setupStatements[0]))
+        #expect(recorder.scripts[2].hasSuffix(";TP.b(0)"))
+    }
+
+    /// A reconnect has a new interpreter, which nothing tells this sender
+    /// about unless a command fails first. Without the setup the first tap
+    /// after it would be a ReferenceError.
+    @Test func aNewConnectionGetsTheSetupAgain() async {
+        let recorder = Recorder()
+        let clock = Clock()
+        let pointer = makePointer(clock)
+        pointer.send([.move(dx: 1, dy: 0)], keepsState: true, via: recorder.run)
+        await settle()
+        pointer.connectionChanged()
+        clock.nextFrame()
+        pointer.send([.click(.left, count: 1)], keepsState: true, via: recorder.run)
+        await settle()
+        #expect(recorder.scripts.count == 2)
+        #expect(recorder.scripts[1].hasPrefix(PointerScript.setupStatements[0]))
+        #expect(recorder.scripts[1].hasSuffix("TP.c(0,1)"))
+    }
+
+    @Test func aScriptErrorOnAButtonChangeRestatesIt() async {
+        let recorder = Recorder()
+        let clock = Clock()
+        let pointer = makePointer(clock)
+        pointer.send([.move(dx: 1, dy: 0)], keepsState: true, via: recorder.run)
+        await settle()
+        recorder.replies = [.success("Error: ReferenceError: Can't find variable: TP")]
+        clock.nextFrame()
+        pointer.send([.press], keepsState: true, via: recorder.run)
+        await settle()
+        clock.nextFrame()
+        pointer.send([.move(dx: 2, dy: 0)], keepsState: true, via: recorder.run)
+        await settle()
+        #expect(recorder.scripts.last?.hasSuffix("TP.b(1);TP.m(2.00,0.00,1)") == true)
+    }
+}
+
+private extension PointerOp {
+    var isClickForTest: Bool {
+        if case .click = self { return true }
+        return false
     }
 }
 
@@ -566,6 +814,132 @@ struct StreamingPointerTests {
         #expect(stream.written == "m 9000.0 5.00 1.00\nc 9000.0 0 1\ns 9000.0 0.00 5.00\nm 9000.0 2.00 2.00\n")
         _ = pointer.send([.move(dx: 1, dy: 1)], at: 9.5, via: opener.open)
         #expect(stream.written.hasSuffix("m 9500.0 1.00 1.00\n"), "once ready, ops go as they come")
+    }
+
+    /// The connection drops mid-drag and the finger lifts with no stream to
+    /// hear it. Before this, the next stream was told the button was down.
+    @Test func aReleaseSentAnotherWayIsNotForgotten() async throws {
+        let opener = Opener()
+        let pointer = StreamingPointer(now: { 5 })
+        _ = pointer.send([.press], at: 1, via: opener.open)
+        opener.lineHandlers[0]("r")
+        await settle()
+        opener.closeHandlers[0]()
+        await settle()
+        opener.available = false
+        #expect(!pointer.send([.release], at: 2, via: opener.open))
+        opener.available = true
+        _ = pointer.send([.move(dx: 2, dy: 0)], at: 3, via: opener.open)
+        opener.lineHandlers[1]("r")
+        await settle()
+        #expect(try #require(opener.streams.last).written == "m 5000.0 2.00 0.00\n")
+    }
+
+    @Test func aRestatedPressIsNotPutAheadOfItsRelease() async throws {
+        let opener = Opener()
+        let pointer = StreamingPointer(now: { 5 })
+        _ = pointer.send([.press], at: 1, via: opener.open)
+        opener.lineHandlers[0]("r")
+        await settle()
+        opener.closeHandlers[0]()
+        await settle()
+        _ = pointer.send([.move(dx: 2, dy: 0), .release], at: 2, via: opener.open)
+        opener.lineHandlers[1]("r")
+        await settle()
+        #expect(try #require(opener.streams.last).written == "m 5000.0 2.00 0.00\nu 5000.0\n")
+    }
+
+    /// A tap made for a stream that then failed to start must not click
+    /// when some later stream does.
+    @Test func touchesForAStreamThatNeverStartedAreDropped() async throws {
+        let opener = Opener()
+        let pointer = StreamingPointer(now: { 9 })
+        _ = pointer.send([.click(.left, count: 1)], at: 1, via: opener.open)
+        opener.closeHandlers[0]()
+        await settle()
+        _ = pointer.send([.move(dx: 1, dy: 0)], at: 30, via: opener.open)
+        opener.lineHandlers[1]("r")
+        await settle()
+        #expect(try #require(opener.streams.last).written == "m 9000.0 1.00 0.00\n")
+    }
+
+    @Test func touchesTooOldWhenTheMacIsReadyAreDropped() async throws {
+        let opener = Opener()
+        var time: CFTimeInterval = 10
+        let pointer = StreamingPointer(now: { time })
+        _ = pointer.send([.click(.left, count: 1)], at: 10, via: opener.open)
+        time += StreamingPointer.maxCatchUpAge + 0.5
+        opener.lineHandlers[0]("r")
+        await settle()
+        let stream = try #require(opener.streams.first)
+        #expect(stream.written.isEmpty)
+        _ = pointer.send([.move(dx: 1, dy: 0)], at: time, via: opener.open)
+        #expect(stream.written == "m 11500.0 1.00 0.00\n")
+    }
+
+    /// Opened, never ready, never closed: nothing else would end the wait.
+    @Test func aStreamThatNeverSaysReadyHandsOverToCommands() {
+        let opener = Opener()
+        let pointer = StreamingPointer()
+        #expect(pointer.send([.move(dx: 1, dy: 0)], at: 1, via: opener.open))
+        pointer.readyDeadlinePassed()
+        #expect(opener.streams.first?.closed == true)
+        #expect(!pointer.send([.click(.left, count: 1)], at: 2, via: opener.open))
+        #expect(opener.streams.count == 1)
+    }
+
+    @Test func theDeadlineLeavesAReadyStreamAlone() async {
+        let opener = Opener()
+        let pointer = StreamingPointer()
+        pointer.prepare(via: opener.open)
+        opener.lineHandlers[0]("r")
+        await settle()
+        pointer.readyDeadlinePassed()
+        #expect(opener.streams.first?.closed == false)
+        #expect(pointer.send([.click(.left, count: 1)], at: 2, via: opener.open))
+    }
+
+    /// Two starts can fail in the moment before a dropped connection is
+    /// noticed. The stream is tried again with the next connection, or the
+    /// next time the page shows.
+    @Test func givingUpLastsOnlyUntilThePageOrConnectionIsNew() async {
+        let opener = Opener()
+        let pointer = StreamingPointer()
+        for attempt in 0..<2 {
+            _ = pointer.send([.move(dx: 1, dy: 0)], at: 1, via: opener.open)
+            opener.closeHandlers[attempt]()
+            await settle()
+        }
+        #expect(!pointer.send([.move(dx: 1, dy: 0)], at: 1, via: opener.open))
+        pointer.prepare(via: opener.open)
+        #expect(opener.streams.count == 3)
+        #expect(pointer.send([.move(dx: 1, dy: 0)], at: 1, via: opener.open))
+    }
+
+    /// Hiding the page mid-drag cancels the gesture a moment after the
+    /// stream has closed. The Mac's process let go as it exited, so the late
+    /// release must not open a stream for a page nobody is looking at.
+    @Test func aReleaseAfterThePageHasGoneOpensNothing() async {
+        let opener = Opener()
+        let pointer = StreamingPointer()
+        _ = pointer.send([.press], at: 1, via: opener.open)
+        opener.lineHandlers[0]("r")
+        await settle()
+        pointer.close()
+        #expect(pointer.send([.release], at: 2, via: opener.open))
+        #expect(opener.streams.count == 1)
+    }
+
+    /// Compatibility has no stream, so its button went by command, and the
+    /// release must go that way too.
+    @Test func aReleaseAfterThePageHasGoneStillGoesByCommandOnCompatibility() {
+        let opener = Opener()
+        opener.available = false
+        let pointer = StreamingPointer()
+        pointer.prepare(via: opener.open)
+        #expect(!pointer.send([.press], at: 1, via: opener.open))
+        pointer.close()
+        #expect(!pointer.send([.release], at: 2, via: opener.open))
     }
 
     @Test func leavingThePageClosesTheStream() {

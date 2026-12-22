@@ -26,6 +26,12 @@ struct TrackpadControl: View {
             .onChange(of: isVisible) { _, visible in
                 if visible { stream.prepare(via: openStream) } else { stream.close() }
             }
+            // A new connection has new interpreters, and the stream may work
+            // where the last one's didn't.
+            .onChange(of: controller.connectionGeneration) {
+                pointer.connectionChanged()
+                if isVisible { stream.prepare(via: openStream) }
+            }
             .onDisappear { stream.close() }
     }
 
@@ -39,8 +45,16 @@ struct TrackpadControl: View {
                     .frame(width: proxy.size.width, height: proxy.size.height)
             }
         } else {
-            surface
-                .frame(width: portraitSize.width, height: portraitSize.height)
+            GeometryReader { proxy in
+                let size = Self.stackedSize(in: proxy.size, scale: sizeScale)
+                surface
+                    .frame(width: size.width, height: size.height)
+                    .frame(width: proxy.size.width, height: proxy.size.height)
+            }
+            // As the key pad: no taller than its full size, so portrait can
+            // centre a surface of real height; shorter when that is all the
+            // page has.
+            .frame(idealHeight: fullStackedHeight, maxHeight: fullStackedHeight)
         }
     }
 
@@ -90,9 +104,18 @@ struct TrackpadControl: View {
         }
     }
 
-    /// The key pad's standard portrait footprint: 3 × 4 caps of 84pt, 16pt apart.
-    private var portraitSize: CGSize {
-        CGSize(width: 3 * 84 * sizeScale + 2 * 16, height: 4 * 84 * sizeScale + 3 * 16)
+    private var fullStackedHeight: CGFloat {
+        Self.stackedSize(in: CGSize(width: CGFloat.infinity, height: .infinity), scale: sizeScale).height
+    }
+
+    /// The key pad's standard portrait footprint: 3 × 4 caps, 16pt apart, of
+    /// 84pt each or as much of that as the space holds, down to 44pt.
+    static func stackedSize(in available: CGSize, scale: CGFloat) -> CGSize {
+        let spacing: CGFloat = 16
+        let heightDriven = (available.height - 3 * spacing) / 4
+        let widthDriven = (available.width - 2 * spacing) / 3
+        let cap = min(max(44, min(heightDriven, widthDriven)), 84 * scale)
+        return CGSize(width: 3 * cap + 2 * spacing, height: 4 * cap + 3 * spacing)
     }
 
     /// The key pad's landscape footprint: 4 × 3 caps, 14pt apart, each the
@@ -614,6 +637,11 @@ final class RemotePointer {
     /// A command carrying a button change was lost, so the Mac's button may
     /// not match `held`; the next command restates it.
     private var resyncButton = false
+    /// Restatements sent on their own, with nothing else to carry them. A few,
+    /// so a release lost to a passing failure still lands; not forever, or a
+    /// dead connection would be sent one every frame.
+    private var loneResyncs = 0
+    private static let maxLoneResyncs = 3
     private var scrollRemainder: (dx: Double, dy: Double) = (0, 0)
     private var lastSendTime: CFTimeInterval = -.infinity
     private var run: Run?
@@ -640,13 +668,26 @@ final class RemotePointer {
         self.run = run
         self.keepsState = keepsState
         for op in ops { enqueue(op) }
+        loneResyncs = 0
         pump()
+    }
+
+    /// The transport reconnected: its interpreter is new, and a button state
+    /// the old one never heard can go now.
+    func connectionChanged() {
+        needsSetup = true
+        loneResyncs = 0
+        pump()
+    }
+
+    private var hasSomethingToSend: Bool {
+        !pending.isEmpty || (resyncButton && loneResyncs < Self.maxLoneResyncs)
     }
 
     /// Sends what's pending if the frame and the pipeline allow, and keeps the
     /// frame clock running only while there's something left to send.
     func pump() {
-        guard !pending.isEmpty, let run else {
+        guard hasSomethingToSend, let run else {
             setTicking(false)
             return
         }
@@ -658,7 +699,12 @@ final class RemotePointer {
         var batch = Array(pending.prefix(Self.maxOpsPerSend))
         pending.removeFirst(batch.count)
         if resyncButton {
-            batch.insert(held ? .press : .release, at: 0)
+            if batch.isEmpty { loneResyncs += 1 }
+            // A button change of the batch's own already says it. Restating
+            // a lost press ahead of its release would click.
+            if !batch.contains(where: \.isButtonChange) {
+                batch.insert(held ? .press : .release, at: 0)
+            }
             resyncButton = false
         }
         guard let line = PointerScript.line(for: batch, held: &held, scrollRemainder: &scrollRemainder) else {
@@ -678,7 +724,7 @@ final class RemotePointer {
         run(command) { [weak self] result in
             self?.complete(result, batch: batch, sentAt: sentAt)
         }
-        setTicking(!pending.isEmpty)
+        setTicking(hasSomethingToSend)
     }
 
     private func complete(_ result: Result<String, Error>, batch: [PointerOp], sentAt: CFTimeInterval) {
@@ -689,8 +735,11 @@ final class RemotePointer {
             if output.trimmingCharacters(in: .whitespacesAndNewlines) != PointerScript.successOutput {
                 // Usually a fresh interpreter without `TP`. Those ops are lost
                 // (a fraction of a second of movement); the next command
-                // carries the setup.
+                // carries the setup, and the button if this one changed it.
                 needsSetup = true
+                if batch.contains(where: \.isButtonChange) { resyncButton = true }
+            } else {
+                loneResyncs = 0
             }
         case .failure:
             // The connection dropping, usually. Moves and clicks made since
@@ -734,9 +783,19 @@ private final class FrameTicker: NSObject {
         self.onFrame = onFrame
     }
 
+    /// What the link retains in the ticker's place. A link keeps its target
+    /// alive, so with the ticker as target `deinit` could never run and the
+    /// link would fire for the rest of the session.
+    private final class Target: NSObject {
+        weak var ticker: FrameTicker?
+        @objc func frame() { ticker?.onFrame() }
+    }
+
     func start() {
         guard link == nil else { return }
-        let link = CADisplayLink(target: self, selector: #selector(frame))
+        let target = Target()
+        target.ticker = self
+        let link = CADisplayLink(target: target, selector: #selector(Target.frame))
         link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
         link.add(to: .main, forMode: .common)
         self.link = link
@@ -746,8 +805,6 @@ private final class FrameTicker: NSObject {
         link?.invalidate()
         link = nil
     }
-
-    @objc private func frame() { onFrame() }
 
     deinit { link?.invalidate() }
 }
@@ -811,6 +868,12 @@ final class StreamingPointer {
     private static let maxStartFailures = 2
     /// Well inside the Mac's 1.5 s release-after-silence.
     private static let keepAliveInterval: TimeInterval = 0.3
+    /// The Mac's process says it's ready well inside a second. One that
+    /// hasn't by now won't, and nothing else would end the wait.
+    private static let readyDeadline: TimeInterval = 4
+    /// Touches older than this when the Mac is ready are dropped, not caught
+    /// up: a click this late would land wherever the pointer has since gone.
+    static let maxCatchUpAge: CFTimeInterval = 1
 
     private var stream: PointerStreaming?
     /// Bumped per stream, so a late close from an old one can't touch the next.
@@ -818,15 +881,23 @@ final class StreamingPointer {
     private var isReady = false
     private var startFailures = 0
     private var gaveUp = false
-    /// The button as last sent, so a stream replaced mid-drag can be told.
+    /// The page has gone and taken its stream with it.
+    private var isSuspended = false
+    /// Whether the transport handed over a stream the last time it was asked.
+    private var transportStreams = false
+    /// The button as the gestures last left it, whichever way that was sent.
     private var held = false
+    /// A new process starts with the button up, so a drag still on is said
+    /// first.
     private var heldNeedsRestating = false
     private var keepAlive: Timer?
+    private var readyTimer: Timer?
     private var stats = StreamStats()
     /// Made before the Mac's process was ready. Written as they came, they'd
     /// reach it in one late burst that it replays behind the finger, so they
     /// wait, and go as one catch-up when it's ready.
     private var heldBack: [PointerOp] = []
+    private var heldBackSince: CFTimeInterval = 0
     private var openedAt: CFTimeInterval = 0
 
     private let now: () -> CFTimeInterval
@@ -835,21 +906,37 @@ final class StreamingPointer {
         self.now = now
     }
 
-    /// Opens the stream ahead of use, if it isn't open.
+    /// Opens the stream ahead of use, if it isn't open. Each showing of the
+    /// page, and each new connection, tries afresh: a stream that failed to
+    /// start may only have met a connection on its way out.
     func prepare(via open: Open) {
-        guard !gaveUp, stream == nil else { return }
+        isSuspended = false
+        if gaveUp {
+            gaveUp = false
+            startFailures = 0
+        }
+        guard stream == nil else { return }
         startStream(via: open)
     }
 
     /// False when there's no stream to send on, so the caller sends another way.
     func send(_ ops: [PointerOp], at time: CFTimeInterval, via open: Open) -> Bool {
+        for op in ops where op.isButtonChange { held = op == .press }
         guard !gaveUp else { return false }
-        if stream == nil { startStream(via: open) }
+        if stream == nil {
+            // Nothing opens for a page that's gone. Where its stream carried
+            // the button, the Mac's process let go on its way out, so a late
+            // release has nowhere it needs to go; where commands did, they
+            // still have to carry it.
+            guard !isSuspended else { return transportStreams }
+            startStream(via: open)
+        }
         guard let stream else { return false }
 
         if isReady {
             write(ops, at: time, to: stream)
         } else {
+            if heldBack.isEmpty { heldBackSince = now() }
             heldBack += ops
         }
         updateKeepAlive()
@@ -876,14 +963,17 @@ final class StreamingPointer {
     private func write(_ ops: [PointerOp], at time: CFTimeInterval, to stream: PointerStreaming) {
         var text = ""
         if heldNeedsRestating {
-            text += PointerStreamScript.line(for: held ? .press : .release, at: time)
+            // A button change of the batch's own already says it. A press
+            // restated ahead of a release would click.
+            if held, !ops.contains(where: \.isButtonChange) {
+                text += PointerStreamScript.line(for: .press, at: time)
+            }
             heldNeedsRestating = false
         }
         for op in ops {
-            if op == .press { held = true }
-            if op == .release { held = false }
             text += PointerStreamScript.line(for: op, at: time)
         }
+        guard !text.isEmpty else { return }
         stream.write(text)
         stats.noteSamples(ops.count, at: now())
     }
@@ -895,10 +985,9 @@ final class StreamingPointer {
         stream?.close()
         stream = nil
         isReady = false
-        held = false
-        heldNeedsRestating = false
+        isSuspended = true
         heldBack = []
-        updateKeepAlive()
+        updateTimers()
     }
 
     private func startStream(via open: Open) {
@@ -915,8 +1004,24 @@ final class StreamingPointer {
             { line in deliver { $0.received(line) } },
             { deliver { $0.streamClosed() } }
         )
+        transportStreams = stream != nil
         isReady = false
+        heldNeedsRestating = true
         openedAt = now()
+        updateTimers()
+    }
+
+    /// The stream opened and has said nothing since. Its touches are waiting
+    /// on it, so the wait has to end: commands take over.
+    func readyDeadlinePassed() {
+        guard stream != nil, !isReady else { return }
+        generation += 1
+        stream?.close()
+        stream = nil
+        heldBack = []
+        gaveUp = true
+        appControllerLog("🖱️ Trackpad stream never said it was ready; sending commands instead")
+        updateTimers()
     }
 
     private func received(_ line: String) {
@@ -930,9 +1035,12 @@ final class StreamingPointer {
             if let stream, !heldBack.isEmpty {
                 // Stamped now: they're due now, and their real times would
                 // read to the Mac as a network stall.
-                write(Self.coalesced(heldBack), at: time, to: stream)
+                if time - heldBackSince <= Self.maxCatchUpAge {
+                    write(Self.coalesced(heldBack), at: time, to: stream)
+                }
                 heldBack = []
             }
+            updateTimers()
         case "e":
             guard fields.count >= 4, let id = Int(fields[1]), let delay = Int(fields[2]), let late = Int(fields[3]) else { return }
             stats.noteEcho(id, macDelay: delay, late: late, at: now())
@@ -952,10 +1060,20 @@ final class StreamingPointer {
         }
         stream = nil
         isReady = false
-        // The Mac let go when its input ended. If a drag is still on, the
-        // next stream hears the button first.
-        if held { heldNeedsRestating = true }
+        // Made for a process that never ran. Sent to the next one, whenever
+        // that starts, a tap among them would click out of nowhere.
+        heldBack = []
+        updateTimers()
+    }
+
+    private func updateTimers() {
         updateKeepAlive()
+        readyTimer?.invalidate()
+        readyTimer = nil
+        guard stream != nil, !isReady else { return }
+        readyTimer = Timer.scheduledTimer(withTimeInterval: Self.readyDeadline, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated { self?.readyDeadlinePassed() }
+        }
     }
 
     /// Runs while a stream is open: keep-alives while the button is held,

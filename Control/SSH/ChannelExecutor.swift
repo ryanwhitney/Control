@@ -319,6 +319,14 @@ actor ChannelExecutor {
                 inFlight -= 1
                 return
             }
+            // So may a rebuild have replaced the shell, between this waiter
+            // being resumed and running. Written to the old channel, the
+            // command's sentinel would sit unanswered at the head of the new
+            // handler and every reply after it would be misread.
+            guard chan === shellChannel else {
+                inFlight -= 1
+                continue
+            }
             start(workQueue.removeFirst(), on: chan)
         }
     }
@@ -327,6 +335,7 @@ actor ChannelExecutor {
         // Capture immutable locals so the event-loop closures never touch actor
         // state or the (event-loop-confined) handler off its own loop.
         let handler = shellHandler
+        let generation = shellGeneration
         let eid = executorId
         let key = channelKey
         let sentinel = item.sentinel
@@ -355,15 +364,21 @@ actor ChannelExecutor {
             // hopping through the main actor here put every command completion
             // (heartbeats included) on the main thread for no benefit.
             item.complete(result)
-            Task { await self?.finish(result: result) }
+            Task { await self?.finish(result: result, generation: generation) }
         }
     }
 
     /// Post-command bookkeeping: count consecutive timeouts, rebuild the shell
     /// after a small burst (queue survives), give up after too many rebuilds,
     /// otherwise process the next queued command.
-    private func finish(result: Result<String, Error>) async {
-        if case .failure(let error) = result, case SSHError.timeout = error {
+    ///
+    /// With several commands out, a stalled shell times them all out. Only
+    /// the current shell's results are counted: the stragglers from one
+    /// already torn down would otherwise tear down its replacement too.
+    private func finish(result: Result<String, Error>, generation: Int) async {
+        if generation != shellGeneration {
+            // Nothing to learn about the shell that replaced it.
+        } else if case .failure(let error) = result, case SSHError.timeout = error {
             consecutiveTimeouts += 1
             if consecutiveTimeouts >= maxConsecutiveTimeouts {
                 consecutiveTimeouts = 0

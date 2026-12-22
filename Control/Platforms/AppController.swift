@@ -6,6 +6,9 @@ class AppController: ObservableObject {
     private var platformRegistry: PlatformRegistry
     private var isUpdating = false
     @Published var isActive = true
+    /// Bumped for each new connection, for views holding state that belongs
+    /// to the last one (the trackpad's interpreter and stream).
+    @Published private(set) var connectionGeneration = 0
     
     @Published var hasCompletedInitialUpdate = false
     
@@ -56,6 +59,7 @@ class AppController: ObservableObject {
         lastStateRefresh.removeAll()
         lastActionTime.removeAll()
         assistiveAccessVerified.removeAll()
+        connectionGeneration += 1
     }
 
     func cleanup() {
@@ -69,6 +73,7 @@ class AppController: ObservableObject {
         appControllerLog("Updating SSH Client")
         self.sshClient = client
         isActive = true  // Ensure we're active for upcoming state updates
+        connectionGeneration += 1
     }
     
     func updatePlatformRegistry(_ newRegistry: PlatformRegistry) {

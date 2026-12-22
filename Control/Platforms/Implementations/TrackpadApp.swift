@@ -20,12 +20,18 @@ struct TrackpadApp: AppPlatform {
     var fetchStateIsSelfGuarding: Bool { true }
     var targetsFrontmostApp: Bool { true }
 
+    var assistiveAccessNeed: AssistiveAccessNeed { .allApps(device: "trackpad", sends: "pointer movement") }
+
     private let readout = KeyboardApp()
 
     func fetchState() -> String { readout.fetchState() }
 
+    /// Guarded every time, whatever has passed before. Keyboard can drop the
+    /// guard because a refused key press puts it back; nothing reports a
+    /// refused pointer event, so a grant removed or narrowed later would
+    /// never show here.
     func combinedStatusScript(assumingAssistiveAccess: Bool) -> String {
-        readout.combinedStatusScript(assumingAssistiveAccess: assumingAssistiveAccess)
+        readout.combinedStatusScript(assumingAssistiveAccess: false)
     }
 
     func executeAction(_ action: AppAction) -> String { "" }

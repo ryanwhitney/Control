@@ -101,6 +101,16 @@ private final class PointerStreamHandler: ChannelInboundHandler, @unchecked Send
         }
     }
 
+    func userInboundEventTriggered(context: ChannelHandlerContext, event: Any) {
+        // The Mac refused to run the command. The channel would otherwise
+        // stay open with nothing on the other end.
+        if event is ChannelFailureEvent {
+            sshLog("🖱️ Pointer stream: the Mac refused the command")
+            context.close(promise: nil)
+        }
+        context.fireUserInboundEventTriggered(event)
+    }
+
     func channelInactive(context: ChannelHandlerContext) {
         closeOnce()
         context.fireChannelInactive()

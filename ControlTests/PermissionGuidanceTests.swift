@@ -72,27 +72,34 @@ struct PermissionGuidanceTests {
     }
 
     /// The registry is what the screens read, so the declarations are pinned
-    /// against what was measured: Keyboard everywhere, TV/IINA/mpv their own
-    /// app, and nothing else sends a key.
+    /// against what was measured: Keyboard and Trackpad everywhere,
+    /// TV/IINA/mpv their own app, and nothing else sends a key.
     @Test func platformsDeclareTheirReach() {
         let needs = Dictionary(uniqueKeysWithValues: PlatformRegistry.allPlatforms.map { ($0.id, $0.assistiveAccessNeed) })
-        #expect(needs.filter { $0.value != AssistiveAccessNeed.none } == ["keyboard": everyApp, "tv": .ownApp, "iina": .ownApp, "mpv": .ownApp])
-        #expect(PlatformRegistry.allPlatforms.needingFullControl.map(\.id) == ["keyboard"])
+        #expect(needs.filter { $0.value != AssistiveAccessNeed.none } == [
+            "keyboard": everyApp,
+            "trackpad": .allApps(device: "trackpad", sends: "pointer movement"),
+            "tv": .ownApp,
+            "iina": .ownApp,
+            "mpv": .ownApp,
+        ])
+        #expect(PlatformRegistry.allPlatforms.needingFullControl.map(\.id) == ["keyboard", "trackpad"])
+    }
+
+    /// A refused pointer event is silent, so Trackpad's status read is the
+    /// only place a grant removed mid-session can show.
+    @Test func trackpadChecksThePermissionOnEveryRead() {
+        let trackpad = TrackpadApp()
+        #expect(trackpad.combinedStatusScript(assumingAssistiveAccess: true).contains("UI elements enabled"))
+        #expect(!KeyboardApp().combinedStatusScript(assumingAssistiveAccess: true).contains("UI elements enabled"))
+    }
+
+    @Test func trackpadGetsTheFullControlGuidance() {
+        #expect(PermissionGuidance.resolve(kind: .accessibility, need: TrackpadApp().assistiveAccessNeed, macOSVersion: after) == .fullControl)
+        #expect(PermissionGuidance.resolve(kind: .accessibilityLimited, need: TrackpadApp().assistiveAccessNeed, macOSVersion: after) == .fullControl)
     }
 
     // MARK: - Wording that depends on the apps
-
-    /// Stands in for Trackpad, which lives on another branch.
-    private struct PointerApp: AppPlatform {
-        let id = "pointer"
-        let name = "Trackpad"
-        let defaultEnabled = false
-        let assistiveAccessNeed: AssistiveAccessNeed = .allApps(device: "trackpad", sends: "pointer movement")
-        var supportedActions: [ActionConfig] { [] }
-        func fetchState() -> String { "" }
-        func executeAction(_ action: AppAction) -> String { "" }
-        func actionWithStatus(_ action: AppAction) -> String { "" }
-    }
 
     @Test func oneAppIsNamedInTheSingular() {
         let copy = FullControlCopy(platforms: [KeyboardApp()])
@@ -102,8 +109,15 @@ struct PermissionGuidanceTests {
         #expect(copy.setUpTitle == "Set Up Keyboard")
     }
 
+    @Test func trackpadAloneIsNamedInTheSingular() {
+        let copy = FullControlCopy(platforms: [TrackpadApp()])
+        #expect(copy.reason == "Enabling trackpad controls lets Control work like an external trackpad.")
+        #expect(copy.declineTitle == "Don’t Use Trackpad")
+        #expect(copy.setUpTitle == "Set Up Trackpad")
+    }
+
     @Test func twoAppsAreNamedTogether() {
-        let copy = FullControlCopy(platforms: [KeyboardApp(), PointerApp()])
+        let copy = FullControlCopy(platforms: [KeyboardApp(), TrackpadApp()])
         #expect(copy.reason == "Enabling keyboard and trackpad controls lets Control work like an external keyboard and trackpad.")
         #expect(copy.declineTitle == "Don’t Use Keyboard and Trackpad")
         #expect(copy.declineFootnote == "You can turn on Keyboard and Trackpad later in Manage Apps.")
@@ -115,7 +129,7 @@ struct PermissionGuidanceTests {
     @Test func theAssuranceClaimsOnlyWhatIsSent() {
         #expect(FullControlCopy(platforms: [KeyboardApp()]).facts(mentioningRest: false)
             .contains { $0.headline == "Control uses it only for your key presses" })
-        #expect(FullControlCopy(platforms: [KeyboardApp(), PointerApp()]).facts(mentioningRest: false)
+        #expect(FullControlCopy(platforms: [KeyboardApp(), TrackpadApp()]).facts(mentioningRest: false)
             .contains { $0.headline == "Control uses it only for your key presses and pointer movement" })
     }
 

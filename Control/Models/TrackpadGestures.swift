@@ -8,23 +8,30 @@ import Foundation
 /// The gestures follow a Mac trackpad with tap to click:
 ///  * one finger moves the pointer, faster movement travelling further;
 ///  * a tap clicks, and taps in quick succession double- and triple-click;
-///  * tap, then touch again and move, drags (the button lifts with the finger);
+///  * tap, then touch again, hold a moment and move, drags (the button lifts
+///    with the finger);
 ///  * a two-finger tap right-clicks;
 ///  * two fingers scroll, content following them, and coast after a flick.
 struct TrackpadGestures {
     struct Tuning {
         /// Movement under this, early in a touch, is still a tap.
         var tapSlop: CGFloat = 8
-        /// Once a finger has rested this long, this little movement points:
-        /// slow, deliberate nudges shouldn't have to break the tap slop first.
+        /// Once a touch has lasted too long to be a tap, this little movement
+        /// points: slow, deliberate nudges shouldn't have to break the tap
+        /// slop first. Not sooner, or a tap's own roll on the glass would
+        /// count as a nudge and the click would be lost.
         var restingSlop: CGFloat = 2
-        var restingAfter: TimeInterval = 0.15
         var tapMaxDuration: TimeInterval = 0.3
         /// Between one tap's end and the next's, for a double click.
         var multiClickInterval: TimeInterval = 0.4
         var multiClickDistance: CGFloat = 40
-        /// After a tap, a touch starting this soon that then moves drags.
+        /// After a tap, a touch starting this soon, in about the same place,
+        /// can drag.
         var dragWindow: TimeInterval = 0.35
+        /// It has to rest this long where it landed first. A finger that
+        /// lands already moving is going somewhere else after a click, not
+        /// picking something up.
+        var dragHold: TimeInterval = 0.12
         var minimumPointerGain = 1.1
         var maximumPointerGain = 4.0
         /// Gain added per point-per-second of finger speed.
@@ -34,6 +41,9 @@ struct TrackpadGestures {
         var minimumCoastSpeed = 120.0
         /// A release this long after the last movement is a stop, not a flick.
         var coastStaleness: TimeInterval = 0.05
+        /// Two fingers rarely leave the glass in the same instant. Lifting
+        /// this far apart still ends the scroll as one flick.
+        var liftStagger: TimeInterval = 0.1
         /// Coasting speed kept per millisecond.
         var coastDecayPerMillisecond = 0.997
         var coastStopSpeed = 20.0
@@ -43,8 +53,11 @@ struct TrackpadGestures {
         case undecided
         case pointing
         case scrolling
-        /// A finger left over from a two-finger gesture: it mustn't jump the
-        /// pointer when the other lifts.
+        /// One finger of a scroll has lifted. The one still down mustn't jump
+        /// the pointer, and the scroll resumes if the other comes back.
+        case scrollEnding
+        /// A finger left over from a two-finger tap: it mustn't jump the
+        /// pointer either.
         case ignoring
     }
 
@@ -65,6 +78,12 @@ struct TrackpadGestures {
     private var smoothedSpeed = 0.0
     private var velocity = CGVector.zero
     private var dragArmed = false
+    /// False once a second finger has joined a moving one: lifting then isn't a tap.
+    private var canTap = true
+    /// A second finger joined a pointing one. If it leaves again without
+    /// scrolling, the first goes back to pointing.
+    private var resumesPointing = false
+    private var scrollLiftTime: TimeInterval = 0
 
     private var lastTapTime: TimeInterval?
     private var lastTapLocation = CGPoint.zero
@@ -93,12 +112,33 @@ struct TrackpadGestures {
             touchCount = count
             maxTouches = max(maxTouches, count)
             lastCentroid = centroid
-            if mode == .undecided {
-                startCentroid = centroid
-                travel = 0
-            }
-            if count == 1, mode == .scrolling {
-                mode = .ignoring
+            switch mode {
+            case .undecided:
+                if count == 1, resumesPointing {
+                    mode = .pointing
+                } else {
+                    startCentroid = centroid
+                    travel = 0
+                }
+            case .scrolling:
+                if count == 1 {
+                    mode = .scrollEnding
+                    scrollLiftTime = time
+                }
+            case .scrollEnding:
+                if count >= 2 { mode = .scrolling }
+            case .pointing, .ignoring:
+                // Fingers seldom land together, and the first is often
+                // already moving. Two fingers decide again, from here, so
+                // they can scroll.
+                if count >= 2, !isDragging {
+                    resumesPointing = mode == .pointing
+                    mode = .undecided
+                    canTap = false
+                    startTime = time
+                    startCentroid = centroid
+                    travel = 0
+                }
             }
             return []
         }
@@ -113,6 +153,7 @@ struct TrackpadGestures {
         touchCount = 0
         isDragging = false
         dragArmed = false
+        resumesPointing = false
         mode = .undecided
         lastTapTime = nil
         coastVelocity = nil
@@ -146,7 +187,11 @@ struct TrackpadGestures {
         smoothedSpeed = 0
         velocity = .zero
         coastVelocity = nil
-        dragArmed = count == 1 && lastTapTime.map { time - $0 <= tuning.dragWindow } == true
+        canTap = true
+        resumesPointing = false
+        dragArmed = count == 1
+            && lastTapTime.map { time - $0 <= tuning.dragWindow } == true
+            && hypot(centroid.x - lastTapLocation.x, centroid.y - lastTapLocation.y) <= tuning.multiClickDistance
     }
 
     private mutating func move(to centroid: CGPoint, at time: TimeInterval) -> [PointerOp] {
@@ -163,14 +208,14 @@ struct TrackpadGestures {
         )
 
         switch mode {
-        case .ignoring:
+        case .ignoring, .scrollEnding:
             return []
         case .scrolling:
             return [scroll(delta)]
         case .pointing:
             return [pointerMove(delta)]
         case .undecided:
-            let slop = time - startTime >= tuning.restingAfter ? tuning.restingSlop : tuning.tapSlop
+            let slop = time - startTime > tuning.tapMaxDuration ? tuning.restingSlop : tuning.tapSlop
             guard travel > slop else { return [] }
             // Everything since touch-down at once, so nothing is lost to the slop.
             let sinceStart = CGVector(dx: centroid.x - startCentroid.x, dy: centroid.y - startCentroid.y)
@@ -183,7 +228,7 @@ struct TrackpadGestures {
                 return []
             }
             mode = .pointing
-            if dragArmed {
+            if dragArmed, time - startTime >= tuning.dragHold {
                 isDragging = true
                 return [.press, pointerMove(sinceStart)]
             }
@@ -200,10 +245,11 @@ struct TrackpadGestures {
         }
 
         switch mode {
-        case .scrolling:
+        case .scrolling, .scrollEnding:
             lastTapTime = nil
+            let liftedTogether = mode == .scrolling || time - scrollLiftTime <= tuning.liftStagger
             let speed = hypot(velocity.dx, velocity.dy)
-            if time - lastMoveTime <= tuning.coastStaleness, speed >= tuning.minimumCoastSpeed {
+            if liftedTogether, time - lastMoveTime <= tuning.coastStaleness, speed >= tuning.minimumCoastSpeed {
                 coastVelocity = CGVector(dx: velocity.dx * tuning.scrollGain, dy: velocity.dy * tuning.scrollGain)
                 lastCoastTime = time
             }
@@ -212,7 +258,7 @@ struct TrackpadGestures {
             lastTapTime = nil
             return []
         case .undecided:
-            guard time - startTime <= tuning.tapMaxDuration else {
+            guard canTap, time - startTime <= tuning.tapMaxDuration else {
                 lastTapTime = nil
                 return []
             }

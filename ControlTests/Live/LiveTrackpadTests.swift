@@ -153,6 +153,62 @@ extension LiveIntegrationTests {
     }
 }
 
+extension LiveIntegrationTests {
+    /// The page's own senders, chosen the way the page chooses them: the
+    /// stream where the transport has one (Fast), commands where it doesn't
+    /// (Compatibility). A swipe has to arrive whole on both.
+    ///
+    /// Moves this Mac's pointer 40pt and back. Nothing is clicked.
+    @Test(arguments: LiveEnvironment.Transport.allCases)
+    @MainActor
+    func trackpadSendersMoveThePointer(_ transport: LiveEnvironment.Transport) async throws {
+        let env = try await LivePool.shared.env(transport)
+        let stream = StreamingPointer()
+        let pointer = RemotePointer()
+        let client = env.client
+        let open: StreamingPointer.Open = { command, onLine, onClose in
+            client.openPointerStream(command: command, onLine: onLine, onClose: onClose)
+        }
+        var usedCommands = false
+        func send(_ ops: [PointerOp]) {
+            if !stream.send(ops, at: CACurrentMediaTime(), via: open) {
+                usedCommands = true
+                pointer.send(ops, keepsState: client.keepsJavaScriptState) { script, done in
+                    client.executeJavaScript(script, description: "live-test") { result in
+                        Task { @MainActor in done(result) }
+                    }
+                }
+            }
+        }
+        func pointerX() async throws -> Double {
+            let command = PointerScript.command("TP.here().x", includingSetup: true, keepsState: client.keepsJavaScriptState)
+            let raw: String = try await withCheckedThrowingContinuation { continuation in
+                client.executeJavaScript(command, description: "live-test") { continuation.resume(with: $0) }
+            }
+            return try #require(Double(raw.trimmingCharacters(in: .whitespacesAndNewlines)), "pointer read returned \(raw)")
+        }
+
+        stream.prepare(via: open)
+        defer { stream.close() }
+        // Past the Mac's start-up, so the swipe is streamed, not caught up.
+        try await Task.sleep(nanoseconds: 1_200_000_000)
+
+        let start = try await pointerX()
+        let step = start > 200 ? -8.0 : 8.0
+        for _ in 0..<5 {
+            send([.move(dx: step, dy: 0)])
+            try await Task.sleep(nanoseconds: 16_000_000)
+        }
+        try await Task.sleep(nanoseconds: 700_000_000)
+        let moved = try await pointerX()
+        send([.move(dx: -5 * step, dy: 0)])
+        try await Task.sleep(nanoseconds: 500_000_000)
+
+        #expect(usedCommands == (transport == .compatibility), "Fast streams, Compatibility sends commands")
+        #expect(abs(moved - (start + 5 * step)) < 1, "pointer went from \(start) to \(moved), expected \(start + 5 * step)")
+    }
+}
+
 private final class LockedTime: @unchecked Sendable {
     private let lock = NSLock()
     private var time: Double?

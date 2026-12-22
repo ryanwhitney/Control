@@ -216,6 +216,12 @@ struct OwnAppPermissionSheet: View {
     }
 }
 
+#Preview("Keyboard and Trackpad") {
+    Color.clear.sheet(isPresented: .constant(true)) {
+        FullControlPermissionSheet(platforms: [KeyboardApp(), TrackpadApp()], isLimited: false, onDecline: {}, refresh: { _ in })
+    }
+}
+
 #Preview("Certain apps only") {
     Color.clear.sheet(isPresented: .constant(true)) {
         FullControlPermissionSheet(platforms: [KeyboardApp()], isLimited: true, onDecline: {}, refresh: { _ in })
