@@ -14,6 +14,13 @@ struct PlatformControl: View {
     let selectedName: String
     let onSelectPage: (Int) -> Void
     let titleFocus: AccessibilityFocusState<String?>.Binding
+    /// The connected Mac's, which decides what "How to fix this" opens.
+    var macOSVersion: MacOSVersion?
+    /// Turns the given apps off for this Mac, for someone who would rather not
+    /// grant the full-control permission.
+    var onStopUsing: ((Set<String>) -> Void)?
+    /// The screen's layout, with any fold in this page's own space.
+    let layout: ControlScreenLayout
     @EnvironmentObject var controller: AppController
     @StateObject private var preferences = UserPreferences.shared
     @State private var showingExperimentalAlert = false
@@ -21,32 +28,24 @@ struct PlatformControl: View {
     @State private var permissionHelpKind: PermissionKind?
     @State private var showingCompatibilityInfo = false
     @ObservedObject private var connectionManager = SSHConnectionManager.shared
-    @Environment(\.verticalSizeClass) var verticalSizeClass
-    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     // Ignore Dynamic Type on purpose: a five-action row already fills a small
-    // phone's width, so growth pushes the outer buttons off screen. iPad has the
-    // room, so it grows by controlScale instead.
+    // phone's width, so growth pushes the outer buttons off screen. A large
+    // layout has the room, so it grows by controlScale instead.
     private var primaryIconWidth: CGFloat { 40 * controlScale }
     private var primaryIconHeight: CGFloat { 45 * controlScale }
     private var trackIconWidth: CGFloat { 25 * controlScale }
     private var trackIconHeight: CGFloat { 28 * controlScale }
 
-    private var isPhoneLandscape: Bool {
-        verticalSizeClass == .compact
-    }
+    private var isLandscape: Bool { layout.isLandscape }
+    private var isLarge: Bool { layout.isLarge }
+    private var controlScale: CGFloat { layout.scale }
 
-    /// Regular width *and* height, so it's false for Plus/Max phones in landscape
-    /// (regular width, compact height) and for narrow iPad multitasking, where the
-    /// scaled-up controls wouldn't fit.
-    private var isPad: Bool {
-        horizontalSizeClass == .regular && verticalSizeClass == .regular
-    }
-
-    /// 1 on phones, so no phone path below is affected.
-    private var controlScale: CGFloat { isPad ? 1.4 : 1 }
+    /// Portrait content sits this far above the page's middle, which the dots
+    /// and volume row below would otherwise make look low.
+    private static let lift: CGFloat = 27
 
     private var isKeyPad: Bool { platform.controlStyle == .keyPad }
 
@@ -58,7 +57,7 @@ struct PlatformControl: View {
     // Landscape keeps these tight so the controls get the remaining height,
     // which the key pad sizes its caps from.
     private var titleBottomPadding: CGFloat {
-        if isPhoneLandscape { return 4 }
+        if isLandscape { return 4 }
         return (hasTallControls ? 20 : 50) * controlScale
     }
 
@@ -68,10 +67,10 @@ struct PlatformControl: View {
     private static let permissionButtonAllowance: CGFloat = 50
 
     /// The fix-it button sits in this gap, so the gap gives up its own height
-    /// rather than the page growing — the key pad's portrait height is fixed and
-    /// anything taller clips off the top.
+    /// rather than the page growing, which on a short screen would come out
+    /// of the key pad's caps.
     private var readoutBottomPadding: CGFloat {
-        if isPhoneLandscape { return 4 }
+        if isLandscape { return 4 }
         let base = (hasTallControls ? 24 : 60) * controlScale
         guard state.permissionKind != nil else { return base }
         return max(8, base - Self.permissionButtonAllowance)
@@ -83,6 +82,26 @@ struct PlatformControl: View {
         let position = "app \(selectedIndex + 1) of \(pageCount)"
         guard selectedIndex != pageIndex else { return position }
         return "\(position), \(selectedName)"
+    }
+
+    private var fullControlPlatforms: [any AppPlatform] {
+        controller.platforms.needingFullControl
+    }
+
+    /// Nil when those apps are all there is, since an empty list would bring
+    /// the defaults back.
+    private var stopUsingFullControlApps: (() -> Void)? {
+        guard let onStopUsing else { return nil }
+        let ids = Set(fullControlPlatforms.map(\.id))
+        guard controller.platforms.contains(where: { !ids.contains($0.id) }) else { return nil }
+        return {
+            permissionHelpKind = nil
+            onStopUsing(ids)
+        }
+    }
+
+    private func guidance(for kind: PermissionKind) -> PermissionGuidance {
+        PermissionGuidance.resolve(kind: kind, need: platform.assistiveAccessNeed, macOSVersion: macOSVersion)
     }
 
     private var transportRow: some View {
@@ -126,11 +145,15 @@ struct PlatformControl: View {
     }
 
     var body: some View {
-        VStack(spacing: isPhoneLandscape ? 0 : 16 * controlScale) {
+        PlatformPageLayout(
+            spacing: isLandscape ? 0 : 16 * controlScale,
+            lift: isLandscape ? 0 : Self.lift,
+            fold: layout.fold
+        ) {
             VStack(spacing: hasTallControls ? 0 : 4) {
                 HStack {
                     Text(platform.name)
-                        .font(isPad ? .title : .body)
+                        .font(isLarge ? .title : .body)
                         .fontWeight(.bold)
                         .fontWidth(.expanded)
                         .id(platform.name)
@@ -194,10 +217,10 @@ struct PlatformControl: View {
                         }
                         .accessibilityElement(children: .combine)
                         .accessibilityHidden(state.title.isEmpty && state.subtitle.isEmpty)
-                        .font(isPad ? .title2 : .callout)
+                        .font(isLarge ? .title2 : .callout)
                         .foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity, minHeight: isPhoneLandscape || hasTallControls ? 0 : 40 * controlScale)
-                        .padding(.horizontal, isPhoneLandscape || hasTallControls ? 64 : 10)
+                        .frame(maxWidth: .infinity, minHeight: isLandscape || hasTallControls ? 0 : 40 * controlScale)
+                        .padding(.horizontal, isLandscape || hasTallControls ? 64 : 10)
                         .transition(.opacity)
                         .animation(.spring(response: 0.4, dampingFraction: 0.8), value: state.title)
                         .animation(.spring(response: 0.4, dampingFraction: 0.8), value: state.subtitle)
@@ -234,34 +257,27 @@ struct PlatformControl: View {
                 case .keyPad:
                     KeyPadControl(
                         platform: platform,
-                        isCompact: isPhoneLandscape,
+                        isCompact: isLandscape,
                         sizeScale: controlScale,
                         isVisible: selectedIndex == pageIndex && !showingKeyPadEditor && permissionHelpKind == nil
                     )
                 case .trackpad:
                     TrackpadControl(
                         platform: platform,
-                        isCompact: isPhoneLandscape,
+                        isCompact: isLandscape,
                         sizeScale: controlScale,
                         isVisible: selectedIndex == pageIndex && permissionHelpKind == nil && !showingCompatibilityInfo
                     )
                 }
             }
-            // Landscape: the controls take the remaining height, the key pad
-            // top-aligned under the readout and transport rows centred.
-            .frame(
-                maxHeight: isPhoneLandscape ? .infinity : nil,
-                alignment: hasTallControls && isPhoneLandscape ? .top : .center
-            )
-            // Puts back what the clearance below gave up, so transport rows keep
-            // their position while the dots stay lower. The key pad keeps the
-            // space: its portrait height is fixed.
-            .padding(.top, isPhoneLandscape || hasTallControls ? 0 : 0 * controlScale)
+            // Landscape: the controls take the remaining height.
+            .frame(maxHeight: isLandscape ? .infinity : nil)
             // Keeps the controls clear of the dots, which overlay the pager's
             // bottom edge 14pt below its slot (see ControlView).
-            .padding(.bottom, isPhoneLandscape ? 40 : 40 * controlScale)
+            .padding(.bottom, isLandscape ? 40 : 40 * controlScale)
         }
-        .padding(.top, isPhoneLandscape ? 4 : 0)
+        // Not with a fold, whose frame is in the page's space.
+        .padding(.top, isLandscape && layout.fold == nil ? 4 : 0)
         .onAppear {
             Task {
                 guard controller.hasCompletedInitialUpdate else { return }
@@ -279,8 +295,28 @@ struct PlatformControl: View {
         .sheet(isPresented: $showingKeyPadEditor) {
             KeyPadEditorView()
         }
-        .sheet(item: $permissionHelpKind) { kind in
-            PermissionsHelpSheet(kind: kind)
+        .sheet(item: $permissionHelpKind) { openedKind in
+            PermissionGuidanceSheet(
+                platform: platform,
+                // The live kind where there is one, so the sheet follows the
+                // Mac from "not allowed" to "allowed for certain apps".
+                kind: state.permissionKind ?? openedKind,
+                macOSVersion: macOSVersion,
+                fullControlPlatforms: fullControlPlatforms,
+                onDecline: stopUsingFullControlApps,
+                refresh: { filingRequest in
+                    if filingRequest {
+                        await controller.requestAssistiveAccess()
+                    }
+                    await controller.updateState(for: platform, force: true)
+                }
+            )
+        }
+        .onChange(of: state.permissionKind) { _, newKind in
+            // The full-control steps wait on the Mac, and this is its answer.
+            if newKind == nil, let openedKind = permissionHelpKind, guidance(for: openedKind) == .fullControl {
+                permissionHelpKind = nil
+            }
         }
         .sheet(isPresented: $showingCompatibilityInfo) {
             TrackpadCompatibilityInfo()
@@ -307,7 +343,7 @@ struct PlatformControl: View {
                     .foregroundStyle(.tint)
                     .accessibilityHidden(true)
             }
-            .font(isPad ? .title2 : .callout)
+            .font(isLarge ? .title2 : .callout)
             .frame(maxWidth: .infinity)
         }
         .buttonStyle(.plain)
@@ -332,7 +368,8 @@ private struct PlatformControlPreviewHost: View {
             selectedIndex: 0,
             selectedName: "Safari",
             onSelectPage: { _ in },
-            titleFocus: $titleFocus
+            titleFocus: $titleFocus,
+            layout: ControlScreenLayout(size: CGSize(width: 390, height: 600), fold: nil, isRegular: false)
         )
     }
 }
@@ -342,7 +379,8 @@ private struct PlatformControlPreviewHost: View {
     client.connect(
         host: ProcessInfo.processInfo.environment["ENV_HOST"] ?? "",
         username: ProcessInfo.processInfo.environment["ENV_USER"] ?? "",
-        password: ProcessInfo.processInfo.environment["ENV_PASS"] ?? ""
+        password: ProcessInfo.processInfo.environment["ENV_PASS"] ?? "",
+        expecting: .firstUse
     ) { _ in }
 
     return PlatformControlPreviewHost()

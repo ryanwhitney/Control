@@ -6,7 +6,10 @@ import NIOPosix
 /// Shared connect sequence for both SSH transports:
 ///
 /// 1. TCP connect (4 s NIO connect timeout inside a 5 s overall watchdog).
-/// 2. Open one SSH *session* child channel. NIOSSH only completes child-channel
+/// 2. Key exchange, where `HostKeyPinningDelegate` checks the server's host key
+///    against `expectation`. A rejected key ends the connection there, before
+///    the password is offered.
+/// 3. Open one SSH *session* child channel. NIOSSH only completes child-channel
 ///    creation after user authentication, so success here means
 ///    "authenticated", not merely "TCP is up" — a wrong password fails fast via
 ///    `PasswordAuthDelegate` instead of being reported as a successful
@@ -19,6 +22,8 @@ enum SSHTransportConnector {
     struct Established {
         let connection: Channel
         let session: Channel
+        /// The key the server presented and the expectation accepted.
+        let hostKey: SSHHostKey
     }
 
     static func connect(
@@ -26,6 +31,8 @@ enum SSHTransportConnector {
         host: String,
         username: String,
         password: String,
+        expecting expectation: HostKeyExpectation,
+        onHostKeyAccepted: (@Sendable (SSHHostKey) -> Void)? = nil,
         connectionId: String,
         makeChildHandlers: @escaping () -> [ChannelHandler],
         completion: @escaping (Result<Established, Error>) -> Void
@@ -50,24 +57,41 @@ enum SSHTransportConnector {
             }
         }
 
+        let hostKeyDelegate = HostKeyPinningDelegate(expectation: expectation)
+        hostKeyDelegate.onAccept = onHostKeyAccepted
+        // Reported from here, ahead of NIOSSH tearing the connection down,
+        // so the result is the rejection and not a generic network error.
+        // This runs inside key exchange, on the read path: closing in place
+        // would re-enter NIOSSH's state machine mid-message.
+        hostKeyDelegate.onReject = { error in
+            attempt.finish(.failure(error), closingInPlace: false) {
+                timeout.cancel()
+                sshLog("❌ [\(connectionId)] Host key rejected: \(error)")
+            }
+        }
+
         let bootstrap = ClientBootstrap(group: group)
             .channelOption(ChannelOptions.socketOption(.so_reuseaddr), value: 1)
             .channelOption(ChannelOptions.socket(IPPROTO_TCP, TCP_NODELAY), value: 1)
             .channelOption(ChannelOptions.connectTimeout, value: .seconds(4)) // shorter than the 5 s watchdog
             .channelInitializer { channel in
-                channel.pipeline.addHandler(NIOSSHHandler(
-                    role: .client(.init(
-                        userAuthDelegate: authDelegate,
-                        serverAuthDelegate: AcceptAllHostKeysDelegate()
-                    )),
-                    allocator: channel.allocator,
-                    inboundChildChannelInitializer: { childChannel, channelType in
-                        guard channelType == .session else {
-                            return childChannel.eventLoop.makeFailedFuture(SSHError.invalidChannelType)
+                // The handler isn't Sendable, so it's added in place on the
+                // channel's own loop, where the initializer already runs.
+                channel.eventLoop.makeCompletedFuture {
+                    try channel.pipeline.syncOperations.addHandler(NIOSSHHandler(
+                        role: .client(.init(
+                            userAuthDelegate: authDelegate,
+                            serverAuthDelegate: hostKeyDelegate
+                        )),
+                        allocator: channel.allocator,
+                        inboundChildChannelInitializer: { childChannel, channelType in
+                            guard channelType == .session else {
+                                return childChannel.eventLoop.makeFailedFuture(SSHError.invalidChannelType)
+                            }
+                            return childChannel.pipeline.addHandlers(makeChildHandlers())
                         }
-                        return childChannel.pipeline.addHandlers(makeChildHandlers())
-                    }
-                ))
+                    ))
+                }
             }
 
         bootstrap.connect(host: host, port: 22).whenComplete { result in
@@ -82,7 +106,16 @@ enum SSHTransportConnector {
                 openSessionChannel(on: connection, makeChildHandlers: makeChildHandlers) { sessionResult in
                     switch sessionResult {
                     case .success(let session):
-                        let delivered = attempt.finish(.success(Established(connection: connection, session: session))) {
+                        // A session only opens after key exchange, which
+                        // always runs the delegate.
+                        guard let hostKey = hostKeyDelegate.presented else {
+                            session.close(promise: nil)
+                            attempt.finish(.failure(SSHError.connectionFailed("Could not read the Mac's identity"))) {
+                                timeout.cancel()
+                            }
+                            return
+                        }
+                        let delivered = attempt.finish(.success(Established(connection: connection, session: session, hostKey: hostKey))) {
                             timeout.cancel()
                         }
                         if !delivered {
@@ -145,11 +178,12 @@ enum SSHTransportConnector {
         }
 
         /// Delivers `result` unless one was already delivered; on failure also
-        /// closes the registered TCP channel. `onDeliver` (logging, watchdog
+        /// closes the registered TCP channel, on a later turn of its event loop
+        /// when `closingInPlace` is false. `onDeliver` (logging, watchdog
         /// cancellation) runs only for the winning call. Returns whether this
         /// call won.
         @discardableResult
-        func finish(_ result: Result<Established, Error>, onDeliver: () -> Void = {}) -> Bool {
+        func finish(_ result: Result<Established, Error>, closingInPlace: Bool = true, onDeliver: () -> Void = {}) -> Bool {
             lock.lock()
             let handler = completion
             completion = nil
@@ -158,8 +192,12 @@ enum SSHTransportConnector {
             lock.unlock()
 
             guard let handler else { return false }
-            if case .failure = result {
-                channel?.close(promise: nil)
+            if case .failure = result, let channel {
+                if closingInPlace {
+                    channel.close(promise: nil)
+                } else {
+                    channel.eventLoop.execute { channel.close(promise: nil) }
+                }
             }
             onDeliver()
             handler(result)
@@ -214,13 +252,6 @@ class PasswordAuthDelegate: NIOSSHClientUserAuthenticationDelegate {
                 offer: .password(.init(password: password))
             )
         )
-    }
-}
-
-class AcceptAllHostKeysDelegate: NIOSSHClientServerAuthenticationDelegate {
-    func validateHostKey(hostKey: NIOSSHPublicKey, validationCompletePromise: EventLoopPromise<Void>) {
-        // Accept all host keys - in production, you should verify against known hosts
-        validationCompletePromise.succeed(())
     }
 }
 

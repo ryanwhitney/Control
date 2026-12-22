@@ -7,6 +7,7 @@ struct MPVApp: AppPlatform {
     // Status uses System Events (title read; actions foreground the app), so it's
     // kept out of the global sweep and refreshed only when its tab is on screen.
     let checksStatusOnlyWhenVisible = true
+    let assistiveAccessNeed: AssistiveAccessNeed = .ownApp
 
     var supportedActions: [ActionConfig] {
         [

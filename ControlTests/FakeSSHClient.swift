@@ -6,7 +6,8 @@ import Foundation
 /// AppleScript output via `responder`, so tests can assert both what the
 /// controller *sent* (channel + script) and how it reacts to a given reply.
 ///
-/// Nothing here connects: `connect`/`disconnect` are no-ops. Calls are recorded
+/// Nothing here connects: `connect` only records the call and plays the host
+/// key check, and `disconnect` is a no-op. Commands are recorded
 /// and the completion is invoked synchronously, which is enough for
 /// `AppController.executeCommand`'s `withCheckedContinuation` to resume in place.
 final class FakeSSHClient: SSHClientProtocol {
@@ -27,8 +28,57 @@ final class FakeSSHClient: SSHClientProtocol {
     /// strategy; defaults to the streaming value so tests get that path.
     var serializesAppCommands: Bool = true
 
-    func connect(host: String, username: String, password: String, completion: @escaping (Result<Void, Error>) -> Void) {
-        completion(.success(()))
+    struct ConnectCall: Equatable {
+        let host: String
+        let expectation: HostKeyExpectation
+    }
+
+    /// Every `connect` call, in order.
+    private(set) var connectCalls: [ConnectCall] = []
+
+    /// The host key the fake server presents.
+    var hostKey = SSHHostKey(fingerprint: "SHA256:fakeFAKEfakeFAKEfakeFAKEfakeFAKEfakeFAKEfak", keyType: "ssh-ed25519")
+
+    /// What the connection fails with before any key is exchanged, e.g. a
+    /// timeout. Nil reaches the server.
+    var failureBeforeKeyExchange: Error?
+
+    /// What sign-in fails with once the host key has passed, e.g. a rejected
+    /// password. Nil signs in.
+    var signInFailure: Error?
+
+    /// Plays a server that stalls past the connect watchdog: the attempt is
+    /// reported as timed out first, and the key passes just after.
+    var acceptsKeyAfterTimingOut = false
+
+    /// Judges `hostKey` against the expectation the way the real transport
+    /// does: the key first, and sign-in only if it passes.
+    func connect(host: String, username: String, password: String, expecting expectation: HostKeyExpectation, onHostKeyAccepted: (@Sendable (SSHHostKey) -> Void)?, completion: @escaping (Result<SSHHostKey, Error>) -> Void) {
+        connectCalls.append(ConnectCall(host: host, expectation: expectation))
+        if acceptsKeyAfterTimingOut {
+            completion(.failure(SSHError.timeout))
+            onHostKeyAccepted?(hostKey)
+            return
+        }
+        if let failureBeforeKeyExchange {
+            completion(.failure(failureBeforeKeyExchange))
+            return
+        }
+        switch expectation {
+        case .pinned(let expected) where expected != hostKey:
+            completion(.failure(SSHError.hostKeyMismatch(HostKeyMismatch(expected: expected, presented: hostKey))))
+            return
+        case .unreadableRecord:
+            completion(.failure(SSHError.hostKeyMismatch(HostKeyMismatch(expected: nil, presented: hostKey))))
+            return
+        case .firstUse, .pinned:
+            onHostKeyAccepted?(hostKey)
+        }
+        if let signInFailure {
+            completion(.failure(signInFailure))
+        } else {
+            completion(.success(hostKey))
+        }
     }
 
     func disconnect() {}

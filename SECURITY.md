@@ -1,6 +1,6 @@
 # Security
 
-Control connects to MacOS machines over SSH and is intended to work over a local network.
+Control connects to your Mac over SSH and is intended to work over a local network.
 
 ## Login & Password Storage
 
@@ -13,9 +13,9 @@ When you save your Mac's username and password:
 - It's never written to disk in plain text
 - It's never sent anywhere except directly to your Mac for SSH authentication
 
-## SSH Security Note
+## SSH Security
 
-The app currently accepts all SSH host keys without verification. While it's fine for local network use (and makes the initial connection smoother), you should be aware that it means the app won't warn you if the remote machine’s host key changes.
+Control remembers each Mac's SSH host key the first time you sign in. After that, it checks the key on every connection. If a responding machine's key doesn't match what's saved, Control alerts you and sends nothing.
 
 ## Permissions
 
@@ -23,10 +23,9 @@ Control needs a few permissions to work:
 1. Local network access, to find and connect to your Mac
 2. Remote Login enabled on the Mac
 3. Automation permissions on your Mac for each specific media app
-
-These permissions are only used for their intended purpose - controlling media playback.
+4. For controls requiring deeper permissions, like Keyboard, Accessibility permissions are required.
 
 ## Found a Security Issue?
 
-If you find a security vulnerability, please report it by opening a GitHub issue with [SECURITY] in the title or contacting the support address at https://rw.is/control
+If you find a security issue within Control, please report it by opening a GitHub issue with [SECURITY] in the title or contacting the support address at https://rw.is/control
 

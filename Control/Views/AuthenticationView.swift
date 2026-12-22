@@ -20,6 +20,8 @@ struct AuthenticationView: View {
     @Binding var saveCredentials: Bool
     /// Edit mode's "Open on launch" toggle; nil hides it.
     private let opensOnLaunch: Binding<Bool>?
+    /// Authenticate mode's reason for asking, when it isn't the usual one.
+    private let note: String?
 
     @State private var showLoginUsernameHelpSheet = false
 
@@ -76,6 +78,7 @@ struct AuthenticationView: View {
          password: Binding<String>,
          saveCredentials: Binding<Bool>,
          opensOnLaunch: Binding<Bool>? = nil,
+         note: String? = nil,
          onSuccess: @escaping (String, String?) -> Void,
          onCancel: @escaping () -> Void)
     {
@@ -88,6 +91,7 @@ struct AuthenticationView: View {
         self._password = password
         self._saveCredentials = saveCredentials
         self.opensOnLaunch = opensOnLaunch
+        self.note = note
         self.onSuccess = onSuccess
         self.onCancel = onCancel
     }
@@ -156,6 +160,13 @@ struct AuthenticationView: View {
                                 .multilineTextAlignment(.center)
                                 .foregroundStyle(.secondary)
                                 .padding(.horizontal)
+                            if let note {
+                                Text(note)
+                                    .font(.subheadline)
+                                    .multilineTextAlignment(.center)
+                                    .foregroundStyle(.secondary)
+                                    .padding(.horizontal)
+                            }
                             HStack {
                                 Spacer()
                                 usernameHelpButton

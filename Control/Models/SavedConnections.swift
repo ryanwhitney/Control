@@ -8,6 +8,8 @@ class SavedConnections: ObservableObject {
     @Published private(set) var launchHost: String?
     private let saveKey = "SavedConnections"
     private let launchHostKey = "LaunchConnectionHost"
+    private let hostKeyStore: HostKeyStore
+    private let defaults: UserDefaults
     
     struct SavedConnection: Codable, Identifiable {
         let id: UUID
@@ -33,9 +35,11 @@ class SavedConnections: ObservableObject {
         }
     }
     
-    init() {
+    init(hostKeyStore: HostKeyStore = .shared, defaults: UserDefaults = .standard) {
+        self.hostKeyStore = hostKeyStore
+        self.defaults = defaults
         load()
-        launchHost = UserDefaults.standard.string(forKey: launchHostKey)
+        launchHost = defaults.string(forKey: launchHostKey)
     }
     
     func add(hostname: String, name: String? = nil, username: String? = nil, password: String? = nil, saveCredentials: Bool) {
@@ -159,6 +163,20 @@ class SavedConnections: ObservableObject {
         }
     }
     
+    /// Drops the saved password for this host under every spelling it's
+    /// saved as, and nothing else: the next connect asks for it, and the rows
+    /// and their save preferences stay as they are.
+    ///
+    /// Rows match by exact spelling while the host key record ignores case and
+    /// a trailing dot, so one Mac can have two rows sharing one record. A
+    /// password left under the other spelling would be sent without being
+    /// typed.
+    func forgetPasswords(forEverySpellingOf hostname: String) {
+        let name = HostKeyStore.normalize(hostname)
+        let spellings = Set(items.map(\.hostname).filter { HostKeyStore.normalize($0) == name }).union([hostname])
+        spellings.forEach(removePassword(for:))
+    }
+
     private func removePassword(for hostname: String) {
         let deleteQuery: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
@@ -187,7 +205,7 @@ class SavedConnections: ObservableObject {
     }
     
     private func load() {
-        guard let data = UserDefaults.standard.data(forKey: saveKey),
+        guard let data = defaults.data(forKey: saveKey),
               let decoded = try? JSONDecoder().decode([SavedConnection].self, from: data) else {
             return
         }
@@ -196,7 +214,7 @@ class SavedConnections: ObservableObject {
     
     private func save() {
         guard let encoded = try? JSONEncoder().encode(items) else { return }
-        UserDefaults.standard.set(encoded, forKey: saveKey)
+        defaults.set(encoded, forKey: saveKey)
     }
     
     func remove(hostname: String) {
@@ -207,6 +225,13 @@ class SavedConnections: ObservableObject {
         // Remove password from keychain
         removePassword(for: hostname)
         setOpensOnLaunch(false, for: hostname)
+        // Spellings of one hostname share a host key record, so it goes only
+        // with the last of them. Forgetting it sooner would leave the other
+        // row's saved password free to go to whatever answers next.
+        let name = HostKeyStore.normalize(hostname)
+        if !items.contains(where: { HostKeyStore.normalize($0.hostname) == name }) {
+            hostKeyStore.forget(host: hostname)
+        }
     }
 
     func setOpensOnLaunch(_ opensOnLaunch: Bool, for hostname: String) {
@@ -217,7 +242,7 @@ class SavedConnections: ObservableObject {
         } else {
             return
         }
-        UserDefaults.standard.set(launchHost, forKey: launchHostKey)
+        defaults.set(launchHost, forKey: launchHostKey)
     }
 
     /// Set up and with a saved login: can skip the list and the login prompt.

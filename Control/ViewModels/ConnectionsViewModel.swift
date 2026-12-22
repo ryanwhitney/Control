@@ -11,7 +11,18 @@ class ConnectionsViewModel: ObservableObject {
     @Published var saveCredentials = false
     /// The edit sheet's "Open on launch" toggle.
     @Published var opensOnLaunch = false
-    @Published var isAuthenticating = false
+    @Published var isAuthenticating = false {
+        didSet {
+            // An accepted identity change waits on this prompt. Any way the
+            // prompt closes without being submitted abandons it.
+            guard !isAuthenticating else { return }
+            pendingIdentityApproval = nil
+            // After a wrong password closes the prompt, SwiftUI writes false
+            // through the sheet's binding once more. The prompt is about to
+            // come back, and keeps its explanation.
+            if !lastErrorWasAuthFailure { passwordPromptFollowsIdentityChange = false }
+        }
+    }
     @Published var connectionError: (title: String, message: String)?
     @Published var showingAddDialog = false
     @Published var showingError = false
@@ -20,6 +31,23 @@ class ConnectionsViewModel: ObservableObject {
     @Published var activePopover: ActivePopover?
     @Published var showingWhatsNew = false
     @Published var lastErrorWasAuthFailure = false
+
+    /// The warning that a Mac's host key didn't match. The issue outlives the
+    /// flag so the alert keeps its text while it animates away.
+    @Published var showingHostKeyAlert = false
+    @Published private(set) var hostKeyAlert: HostKeyIssue?
+    /// The sheet behind that warning's Learn More.
+    @Published var hostKeyReview: HostKeyIssue?
+    /// A changed identity the user has accepted, not yet recorded. Submitting
+    /// the password prompt that follows hands it to that connect, which
+    /// records it only if the Mac proves it holds that key; backing out of
+    /// the prompt leaves the Mac's record as it was.
+    @Published private(set) var pendingIdentityApproval: HostKeyIssue?
+    /// Whether the password prompt says why it's asking. Outlasts the
+    /// approval, which is spent when the prompt is submitted: the prompt is
+    /// still on screen while it connects, and comes back after a wrong
+    /// password.
+    @Published private(set) var passwordPromptFollowsIdentityChange = false
 
     @Published var networkComputers: [Connection] = []
     @Published var savedComputers: [Connection] = []
@@ -35,9 +63,12 @@ class ConnectionsViewModel: ObservableObject {
     private var hasAppeared = false
     /// A Mac to open once the screen in the way has been popped.
     private var pendingOpenHost: String?
+    /// A host key warning to raise once the screen in the way has been popped.
+    private var pendingHostKeyIssue: HostKeyIssue?
 
-    let savedConnections = SavedConnections()
-    private let connectionManager = SSHConnectionManager.shared
+    let savedConnections: SavedConnections
+    private let connectionManager: SSHConnectionManager
+    private let hostKeyStore: HostKeyStore
     private let preferences = UserPreferences.shared
     private let networkScanner = NetworkScanner()
     private var cancellables = Set<AnyCancellable>()
@@ -52,7 +83,17 @@ class ConnectionsViewModel: ObservableObject {
         !networkComputers.isEmpty || !savedComputers.isEmpty
     }
 
-    init() {
+    /// The defaults are the app's own; tests pass their own of each.
+    init(
+        connectionManager: SSHConnectionManager? = nil,
+        savedConnections: SavedConnections = SavedConnections(),
+        hostKeyStore: HostKeyStore = .shared
+    ) {
+        // Resolved here: a default argument can't name a main-actor value.
+        let connectionManager = connectionManager ?? .shared
+        self.connectionManager = connectionManager
+        self.savedConnections = savedConnections
+        self.hostKeyStore = hostKeyStore
         viewLog("ConnectionsViewModel init starting", view: "ConnectionsViewModel")
 
         updateSavedComputers(savedConnections.items)
@@ -102,6 +143,13 @@ class ConnectionsViewModel: ObservableObject {
                 self?.updateSavedComputers(items)
             }
             .store(in: &cancellables)
+
+        // A screen's own (re)connect met a different host key.
+        connectionManager.hostKeyMismatchHandler = { [weak self] host, mismatch in
+            guard let self else { return false }
+            handleInSessionHostKeyMismatch(host: host, mismatch: mismatch)
+            return true
+        }
 
         HomeScreenQuickActions.shared.$requestedHost
             .compactMap { $0 }
@@ -173,11 +221,13 @@ class ConnectionsViewModel: ObservableObject {
 
         logConnectionAttempt(computer: computer)
         connectingComputer = computer
+        let acceptedKey = takePendingIdentityApproval(for: computer)
 
         Task {
             do {
-                try await performConnection(computer: computer)
+                try await performConnection(computer: computer, accepting: acceptedKey)
                 connectingComputer = nil
+                forgetOldPasswordsIfRecorded(acceptedKey, for: computer)
 
                 viewLog("Saving credentials after successful verification with saveCredentials: \(saveCredentials)", view: "ConnectionsViewModel")
                 savedConnections.add(
@@ -191,6 +241,7 @@ class ConnectionsViewModel: ObservableObject {
                 navigateToApp(computer: computer)
             } catch {
                 connectingComputer = nil
+                forgetOldPasswordsIfRecorded(acceptedKey, for: computer)
                 handleConnectionError(error: error, computer: computer)
             }
         }
@@ -244,6 +295,8 @@ class ConnectionsViewModel: ObservableObject {
         activePopover = nil
         showingAddDialog = false
         isAuthenticating = false
+        hostKeyReview = nil
+        showingHostKeyAlert = false
 
         if navigateToControl || showingSetupFlow {
             // The pop's own cleanup disconnects and clears the selection;
@@ -275,6 +328,155 @@ class ConnectionsViewModel: ObservableObject {
         Task { @MainActor in
             open(host: host)
         }
+    }
+
+    // MARK: Host key warnings
+
+    private func makeHostKeyIssue(_ mismatch: HostKeyMismatch, for computer: Connection) -> HostKeyIssue {
+        HostKeyIssue(computer: computer, mismatch: mismatch)
+    }
+
+    private func presentHostKeyAlert(_ issue: HostKeyIssue) {
+        hostKeyAlert = issue
+        showingHostKeyAlert = true
+    }
+
+    /// True when the list is on screen with nothing over it and nothing under
+    /// way: the only state a warning may interrupt or clean up after.
+    private var listIsIdle: Bool {
+        !navigateToControl && !showingSetupFlow
+            && connectingComputer == nil
+            && !isAuthenticating && !showingAddDialog && activePopover == nil
+            && !showingWhatsNew
+            && !showingError && !showingHostKeyAlert && hostKeyReview == nil
+    }
+
+    /// A pushed screen's (re)connect met a different host key. That screen
+    /// comes off first, so the warning and what follows it live on the list
+    /// however the connection started.
+    private func handleInSessionHostKeyMismatch(host: String, mismatch: HostKeyMismatch) {
+        viewLog("Host key mismatch in session for \(host.redacted())", view: "ConnectionsViewModel")
+
+        guard navigateToControl || showingSetupFlow else {
+            // The screen that asked has already been left. Warn if the list
+            // is simply sitting there; if the user has moved on to something
+            // else, the next attempt at this Mac will warn instead.
+            guard listIsIdle else { return }
+            let computer = savedConnections.items
+                .first { HostKeyStore.normalize($0.hostname) == HostKeyStore.normalize(host) }
+                .map(Connection.fromSavedConnection)
+                ?? Connection(id: host, name: host, host: host, type: .manual, lastUsername: nil)
+            presentHostKeyAlert(makeHostKeyIssue(mismatch, for: computer))
+            return
+        }
+
+        // An attempt left over from a Mac the user has since left must not
+        // close the screen of the one they're on now.
+        guard let computer = selectedConnection,
+              HostKeyStore.normalize(computer.host) == HostKeyStore.normalize(host) else { return }
+
+        activePopover = nil
+        showingAddDialog = false
+        isAuthenticating = false
+
+        // The pop's own cleanup runs first; `resumePendingHostKeyIssue`
+        // picks this up after it.
+        pendingHostKeyIssue = makeHostKeyIssue(mismatch, for: computer)
+        pendingOpenHost = nil
+        withoutAnimation {
+            navigateToControl = false
+            showingSetupFlow = false
+        }
+    }
+
+    /// Called by the root view once a popped screen is gone.
+    func resumePendingHostKeyIssue() {
+        guard let issue = pendingHostKeyIssue else { return }
+        pendingHostKeyIssue = nil
+        Task { @MainActor in
+            // A sheet the popped screen had up is still animating away, and
+            // an alert raised under it would be dropped.
+            try? await Task.sleep(for: .milliseconds(450))
+            await waitForLeftoverPresentation()
+            // If the user started something else in that moment, leave them
+            // to it: nothing was sent, and this Mac will warn again next time.
+            guard listIsIdle else { return }
+            presentHostKeyAlert(issue)
+        }
+    }
+
+    /// The pause before the warning usually outlasts a closing sheet. One
+    /// caught partway through opening can take longer, and an alert raised
+    /// while it's still there never appears, so this waits for it to go.
+    private func waitForLeftoverPresentation() async {
+        for _ in 0..<20 {
+            let presenting = UIApplication.shared.connectedScenes
+                .compactMap { ($0 as? UIWindowScene)?.keyWindow?.rootViewController }
+                .contains { $0.presentedViewController != nil }
+            guard presenting else { return }
+            try? await Task.sleep(for: .milliseconds(100))
+        }
+    }
+
+    /// The warning was dismissed, by either button: the attempt is over.
+    func hostKeyAlertDidDismiss() {
+        // Only the failed attempt's leftovers are cleared, never the state
+        // of something that has started since.
+        guard !navigateToControl, !showingSetupFlow, connectingComputer == nil, !isAuthenticating else { return }
+        selectedConnection = nil
+        username = ""
+        password = ""
+    }
+
+    func reviewHostKeyIssue(_ issue: HostKeyIssue) {
+        hostKeyReview = issue
+    }
+
+    func declineHostKeyChange() {
+        hostKeyReview = nil
+    }
+
+    /// The user vouched for the new identity. Nothing is recorded yet: the
+    /// review sheet closes, and `hostKeyReviewDidDismiss` asks for the
+    /// password.
+    func acceptHostKeyChange(_ issue: HostKeyIssue) {
+        pendingIdentityApproval = issue
+        hostKeyReview = nil
+    }
+
+    /// Called once the review sheet is fully gone, so the password prompt
+    /// never tries to rise while it's still on screen.
+    func hostKeyReviewDidDismiss() {
+        guard let issue = pendingIdentityApproval else { return }
+        let host = issue.computer.host
+        selectedConnection = issue.computer
+        username = savedConnections.lastUsername(for: host) ?? issue.computer.lastUsername ?? ""
+        password = ""
+        saveCredentials = savedConnections.getSaveCredentialsPreference(for: host)
+        // Assigned directly: `isAuthenticating`'s observer would clear the
+        // approval if this went through a false value first.
+        isAuthenticating = true
+        passwordPromptFollowsIdentityChange = true
+    }
+
+    /// The key the user accepted for this Mac, if the prompt being submitted
+    /// is the one that followed. It is spent either way: an approval is for
+    /// one attempt.
+    private func takePendingIdentityApproval(for computer: Connection) -> SSHHostKey? {
+        guard let approval = pendingIdentityApproval,
+              HostKeyStore.normalize(approval.computer.host) == HostKeyStore.normalize(computer.host) else { return nil }
+        pendingIdentityApproval = nil
+        return approval.mismatch.presented
+    }
+
+    /// The saved password belongs to the old identity. Once the accepted key
+    /// is the recorded one, it goes, under every spelling of the host: the new
+    /// identity only ever gets a password that was typed for it. If the
+    /// attempt never reached the Mac, nothing was recorded and nothing goes.
+    private func forgetOldPasswordsIfRecorded(_ acceptedKey: SSHHostKey?, for computer: Connection) {
+        guard let acceptedKey, hostKeyStore.record(for: computer.host)?.key == acceptedKey else { return }
+        savedConnections.forgetPasswords(forEverySpellingOf: computer.host)
+        viewLog("Recorded the accepted identity for \(computer.host.redacted())", view: "ConnectionsViewModel")
     }
 
     private func withoutAnimation(_ changes: () -> Void) {
@@ -333,20 +535,37 @@ class ConnectionsViewModel: ObservableObject {
         cleanupTimers()
     }
 
-    private func performConnection(computer: Connection) async throws {
+    private func performConnection(computer: Connection, accepting acceptedKey: SSHHostKey? = nil) async throws {
         // `connect()` tears down any existing connection itself, so there's no
         // pre-disconnect step here.
         try await connectionManager.connect(
             host: computer.host,
             username: username,
-            password: password
+            password: password,
+            accepting: acceptedKey
         )
 
         viewLog("✓ ConnectionsViewModel: Connection verified successfully", view: "ConnectionsViewModel")
     }
 
     private func handleConnectionError(error: Error, computer: Connection) {
+        let promptFollowedIdentityChange = passwordPromptFollowsIdentityChange
         isAuthenticating = false
+        var error = error
+
+        if case SSHError.hostKeyMismatch(let mismatch) = error {
+            if hostKeyStore.record(for: computer.host)?.key == mismatch.presented {
+                // Only when an accepted key was demanded and the Mac Control
+                // already knows answered instead. That Mac is no stranger, so
+                // this is a failed attempt and not something to warn about.
+                error = SSHError.connectionFailed("The Mac that answered was not the one being accepted")
+            } else {
+                viewLog("Host key mismatch for \(computer.host.redacted())", view: "ConnectionsViewModel")
+                lastErrorWasAuthFailure = false
+                presentHostKeyAlert(makeHostKeyIssue(mismatch, for: computer))
+                return
+            }
+        }
 
         if let sshError = error as? SSHError {
             viewLog("✅ Successfully handled SSHError: \(sshError)", view: "ConnectionsViewModel")
@@ -356,6 +575,8 @@ class ConnectionsViewModel: ObservableObject {
             // Track if this was an auth failure so we can re-prompt for credentials
             if case .authenticationFailed = sshError {
                 lastErrorWasAuthFailure = true
+                // The prompt that follows this error is the same one again.
+                passwordPromptFollowsIdentityChange = promptFollowedIdentityChange
             } else {
                 lastErrorWasAuthFailure = false
             }

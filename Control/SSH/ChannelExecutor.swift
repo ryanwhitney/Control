@@ -339,7 +339,7 @@ actor ChannelExecutor {
         chan.eventLoop.execute {
             handler.addCommand(sentinel: sentinel, promise: promise)
             let buffer = chan.allocator.buffer(string: payload)
-            chan.writeAndFlush(NIOAny(SSHChannelData(type: .channel, data: .byteBuffer(buffer))), promise: nil)
+            chan.writeAndFlush(SSHChannelData(type: .channel, data: .byteBuffer(buffer)), promise: nil)
         }
 
         // Watchdog: on timeout, fail *this* command on the event loop so a stale

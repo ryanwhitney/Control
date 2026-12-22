@@ -12,6 +12,12 @@ class SSHConnectionManager: ObservableObject, SSHClientProtocol {
     /// `connect()` before any command is dispatched, and only read thereafter.
     private nonisolated(unsafe) var sshClient: SSHClientProtocol
     private var currentCredentials: Credentials?
+    /// The connected Mac's macOS version, once it has answered. Kept across a
+    /// reconnect to the same Mac so screens that depend on it don't flicker.
+    @Published private(set) var macOSVersion: MacOSVersion?
+    private var macOSVersionHost: String?
+    /// Non-nil once this connection has asked, so each connection asks once.
+    private var macOSVersionLoad: Task<Void, Never>?
     private var connectionLostHandler: (@MainActor (Error?) -> Void)?
     private var pathMonitor: NWPathMonitor?
     private let monitorQueue = DispatchQueue(label: "SSHPathMonitor")
@@ -193,6 +199,43 @@ class SSHConnectionManager: ObservableObject, SSHClientProtocol {
         sshClient.keepsJavaScriptState
     }
 
+    /// The recorded host key for each Mac. Every connect goes through
+    /// `connect(host:username:password:)`, which checks it, so no screen can
+    /// reach a Mac around it. Replaceable so tests don't touch the real one.
+    var hostKeyStore: HostKeyStore = .shared
+
+    /// Takes a host key mismatch met by a screen's own (re)connect, so the
+    /// warning is raised in one place whichever screen was showing. Returns
+    /// whether it took it; if not, the screen reports the error itself.
+    var hostKeyMismatchHandler: (@MainActor (_ host: String, _ mismatch: HostKeyMismatch) -> Bool)?
+
+    /// Replaceable so tests can drive `connect` with a fake transport.
+    var transportFactory: (ConnectionMethod) -> SSHClientProtocol = SSHConnectionManager.makeTransport
+
+    /// Lets an accepted key be recorded only while its attempt is still open.
+    ///
+    /// The transport reports a passing key on its own thread, and a watchdog
+    /// can report the attempt as failed on another. A key that passes after
+    /// that, from a server slow enough to lose the race, must not be recorded
+    /// behind the caller's back: the caller has already acted on the record
+    /// as it stood, including leaving the old saved password in place.
+    private final class AcceptanceWindow: @unchecked Sendable {
+        private let lock = NSLock()
+        private var isClosed = false
+
+        func ifOpen(_ record: () -> Void) {
+            lock.lock()
+            defer { lock.unlock() }
+            if !isClosed { record() }
+        }
+
+        func close() {
+            lock.lock()
+            isClosed = true
+            lock.unlock()
+        }
+    }
+
     /// Builds the SSH transport for the selected connection method.
     private static func makeTransport(for method: ConnectionMethod) -> SSHClientProtocol {
         switch method {
@@ -259,7 +302,20 @@ class SSHConnectionManager: ObservableObject, SSHClientProtocol {
         }
     }
     
-    func connect(host: String, username: String, password: String) async throws {
+    /// Connects and signs in, returning the Mac's host key.
+    ///
+    /// A Mac with a recorded key must present it, or this throws
+    /// `SSHError.hostKeyMismatch` before the password is offered. A Mac with
+    /// none has the key it presents recorded once sign-in succeeds.
+    ///
+    /// `approved` is a changed key the user has just accepted for this Mac,
+    /// and the only way a record is ever replaced. This attempt then demands
+    /// that key instead of the recorded one, and records it at the moment the
+    /// server proves it holds it, which is also the last moment before the
+    /// password goes to it. An attempt that never gets that far leaves the
+    /// record as it was.
+    @discardableResult
+    func connect(host: String, username: String, password: String, accepting approved: SSHHostKey? = nil) async throws -> SSHHostKey {
         connectionLog("SSHConnectionManager: Connection Request")
         
         // Show connection metadata without exposing sensitive info
@@ -276,21 +332,38 @@ class SSHConnectionManager: ObservableObject, SSHClientProtocol {
         // override (set when Fast proved broken on some Mac this session) wins
         // over the user's persisted preference.
         let method = sessionMethodOverride ?? UserPreferences.shared.connectionMethod
-        sshClient = Self.makeTransport(for: method)
+        sshClient = transportFactory(method)
         activeConnectionMethod = method
         connectionEverResponded = false
         connectionLog("Transport: \(method.displayName)\(sessionMethodOverride != nil ? " (auto)" : "")")
 
         connectionState = .connecting
         reconnectPending = false   // a connect attempt is now the active recovery
+        macOSVersionLoad?.cancel()
+        macOSVersionLoad = nil
+        if macOSVersionHost != host {
+            macOSVersion = nil
+            macOSVersionHost = nil
+        }
         currentCredentials = Credentials(host: host, username: username, password: password)
-        
+
+        let store = hostKeyStore
+        let expectation = approved.map { HostKeyExpectation.pinned($0) } ?? store.expectation(for: host)
+        let window = AcceptanceWindow()
+        let recordApproved: (@Sendable (SSHHostKey) -> Void)?
+        if approved != nil {
+            recordApproved = { key in window.ifOpen { store.replace(with: key, for: host) } }
+        } else {
+            recordApproved = nil
+        }
+
         return try await withCheckedThrowingContinuation { continuation in
             let client = self.client // Capture nonisolated client
             var hasResumed = false
             let connectionId = UUID().uuidString.prefix(8)
             
-            client.connect(host: host, username: username, password: password) { result in
+            client.connect(host: host, username: username, password: password, expecting: expectation, onHostKeyAccepted: recordApproved) { result in
+                window.close()
                 Task { @MainActor in
                     guard !hasResumed else {
                         connectionLog("⚠️ [\(connectionId)] Continuation already resumed, ignoring duplicate result: \(result)")
@@ -299,12 +372,16 @@ class SSHConnectionManager: ObservableObject, SSHClientProtocol {
                     hasResumed = true
                     
                     switch result {
-                    case .success:
+                    case .success(let hostKey):
                         connectionLog("✓ [\(connectionId)] Connection successful")
+                        if approved == nil, expectation == .firstUse {
+                            store.pinOnFirstUse(hostKey, for: host)
+                            connectionLog("🔑 [\(connectionId)] Recorded this Mac's host key (\(hostKey.keyType))")
+                        }
                         self.connectionState = .connected
                         self.consecutiveHeartbeatFailures = 0
                         self.recoveryDeadline = nil
-                        continuation.resume()
+                        continuation.resume(returning: hostKey)
                     case .failure(let error):
                         connectionLog("❌ [\(connectionId)] Connection failed: \(error)")
                         self.connectionState = .failed(error.localizedDescription)
@@ -411,9 +488,18 @@ class SSHConnectionManager: ObservableObject, SSHClientProtocol {
                     await onSuccess()
                     return
                 } catch {
-                    // Retrying can't turn password login on.
+                    // Retrying can't turn password login on, and a server
+                    // with the wrong host key will present it again.
                     let isPermanent: Bool
-                    if case SSHError.passwordLoginDisabled = error { isPermanent = true } else { isPermanent = false }
+                    switch error {
+                    case SSHError.passwordLoginDisabled, SSHError.hostKeyMismatch: isPermanent = true
+                    default: isPermanent = false
+                    }
+                    if case SSHError.hostKeyMismatch(let mismatch) = error,
+                       hostKeyMismatchHandler?(host, mismatch) == true {
+                        connectionLog("❌ Connect stopped: host key mismatch")
+                        return
+                    }
                     if isPermanent || attempt >= maxConnectAttempts {
                         connectionLog("❌ Connect failed after \(attempt) attempts: \(error.localizedDescription)")
                         onError(error)
@@ -494,14 +580,51 @@ class SSHConnectionManager: ObservableObject, SSHClientProtocol {
         }
     }
     
+    /// Asks the connected Mac for its macOS version, once per connection.
+    func loadMacOSVersionIfNeeded() {
+        guard macOSVersionLoad == nil, connectionState == .connected,
+              let host = currentCredentials?.host else { return }
+        macOSVersionLoad = Task { [weak self] in
+            // Retried: the Compatibility transport's first command on a fresh
+            // connection can fail outright.
+            for _ in 0..<3 {
+                guard let self, !Task.isCancelled else { return }
+                // A recovering connection is waited out like a failed read.
+                // Returning would leave this task set, and nothing asks again
+                // until the next connect.
+                if self.connectionState == .connected, let version = await self.readMacOSVersion() {
+                    guard !Task.isCancelled else { return }
+                    connectionLog("Mac is running macOS \(version.major).\(version.minor)")
+                    self.macOSVersion = version
+                    self.macOSVersionHost = host
+                    return
+                }
+                try? await Task.sleep(for: .seconds(1))
+            }
+            guard !Task.isCancelled else { return }
+            // Unanswered: the next screen to connect may ask again.
+            self?.macOSVersionLoad = nil
+        }
+    }
+
+    private func readMacOSVersion() async -> MacOSVersion? {
+        await withCheckedContinuation { continuation in
+            executeCommandOnDedicatedChannel("system", MacOSVersion.readScript, description: "system: macOS version") { result in
+                let output = try? result.get()
+                continuation.resume(returning: output.flatMap(MacOSVersion.init(scriptOutput:)))
+            }
+        }
+    }
+
     // MARK: - SSHClientProtocol Conformance
     
-    /// Protocol-required connect method with completion handler
-    nonisolated func connect(host: String, username: String, password: String, completion: @escaping (Result<Void, Error>) -> Void) {
+    /// Protocol-required connect method with completion handler. The passed
+    /// expectation and callback are ignored: the manager's own store decides
+    /// what a host must present, so a caller can't ask for less.
+    nonisolated func connect(host: String, username: String, password: String, expecting expectation: HostKeyExpectation, onHostKeyAccepted: (@Sendable (SSHHostKey) -> Void)?, completion: @escaping (Result<SSHHostKey, Error>) -> Void) {
         Task {
             do {
-                try await self.connect(host: host, username: username, password: password)
-                completion(.success(()))
+                completion(.success(try await self.connect(host: host, username: username, password: password)))
             } catch {
                 completion(.failure(error))
             }

@@ -56,9 +56,10 @@ struct SetupFlowNavigationView: View {
                 username: permContext.username,
                 password: permContext.password,
                 enabledPlatforms: permContext.platformsToCheck,
-                onComplete: {
+                wholeSelection: permContext.enabledPlatforms,
+                onComplete: { declined in
                     // The full selection, not just the checked subset.
-                    savedConnections.updateEnabledPlatforms(permContext.host, platforms: permContext.enabledPlatforms)
+                    savedConnections.updateEnabledPlatforms(permContext.host, platforms: permContext.enabledPlatforms.subtracting(declined))
                     if !context.isReconfiguration {
                         savedConnections.markAsConnected(permContext.host)
                     }
@@ -66,6 +67,12 @@ struct SetupFlowNavigationView: View {
                     temporarySelectedPlatforms = nil
                     
                     onComplete()
+                },
+                onReturnToAppSelection: { declined in
+                    // Saving an empty list would bring the defaults back,
+                    // the declined apps among them.
+                    temporarySelectedPlatforms = permContext.enabledPlatforms.subtracting(declined)
+                    permissionsContext = nil
                 }
             )
         }

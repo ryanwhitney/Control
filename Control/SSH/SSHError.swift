@@ -9,6 +9,10 @@ enum SSHError: Error {
     /// The Mac only offers other login methods (keys, usually): no password
     /// can work, so this mustn't send the user back to the password prompt.
     case passwordLoginDisabled
+    /// The server's host key isn't the one recorded for this Mac. Raised
+    /// before the password is offered, and never worth retrying: the same
+    /// server gives the same answer.
+    case hostKeyMismatch(HostKeyMismatch)
     case connectionFailed(String)
     case timeout
     case channelError(String)
@@ -96,6 +100,11 @@ enum SSHError: Error {
             return (
                 "Password login is off",
                 "\(displayName) only accepts SSH key authentiaction, but Control signs in with your Mac’s password."
+            )
+        case .hostKeyMismatch:
+            return (
+                "Couldn’t Verify \(displayName)",
+                "Control doesn’t recognize the Mac that answered, so it didn’t sign in."
             )
         case .connectionFailed(_):
             return (

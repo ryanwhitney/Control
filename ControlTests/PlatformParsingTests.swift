@@ -57,10 +57,34 @@ struct PlatformParsingTests {
     /// The status read only needs Automation; the pad also needs assistive
     /// access, so the script reports that itself rather than letting a healthy
     /// readout contradict a refused key press.
-    @Test func keyboardStatusGuardsOnAssistiveAccess() {
+    ///
+    /// The setup check asks with the prompting call, since `UI elements enabled`
+    /// never puts sshd-keygen-wrapper in the Accessibility list. It has to sit
+    /// above the tell: inside it, System Events would be the one asking.
+    @Test func keyboardStatusGuardsOnAssistiveAccess() throws {
         let script = KeyboardApp().fetchState()
-        #expect(script.contains("UI elements enabled"))
+        let prompt = try #require(script.range(of: "AXIsProcessTrustedWithOptions($({AXTrustedCheckOptionPrompt:true}))"))
+        let tell = try #require(script.range(of: "tell application \"System Events\""))
+        #expect(prompt.lowerBound < tell.lowerBound)
+        #expect(!script.contains("UI elements enabled"))
         #expect(script.contains(ScriptTokens.accessibilityRequired))
+    }
+
+    /// Both checks above pass when the grant covers only a list of apps, so
+    /// each guard also asks about an app outside any such list. Only that
+    /// refusal may count: a Mac with no Finder running isn't short a grant.
+    @Test func keyboardStatusAsksWhetherTheGrantReachesEveryApp() throws {
+        let unguarded = KeyboardApp().combinedStatusScript(assumingAssistiveAccess: true)
+        #expect(!unguarded.contains(ScriptTokens.accessibilityLimited))
+
+        for script in [KeyboardApp().fetchState(), KeyboardApp().combinedStatusScript(assumingAssistiveAccess: false)] {
+            let tell = try #require(script.range(of: "tell application \"System Events\""))
+            let probe = try #require(script.range(of: "count windows of process \"Finder\""))
+            let front = try #require(script.range(of: "path to frontmost application"))
+            #expect(tell.lowerBound < probe.lowerBound)
+            #expect(probe.lowerBound < front.lowerBound)
+            #expect(script.contains("if errorNumber is -1719 then return \"\(ScriptTokens.accessibilityLimited)\""))
+        }
     }
 
     /// The guard costs ~10ms a poll to catch a condition that's permanent once
@@ -90,21 +114,24 @@ struct PlatformParsingTests {
         let save = "set savedDelims to AppleScript's text item delimiters"
         let restore = "set AppleScript's text item delimiters to savedDelims"
         #expect(script.components(separatedBy: restore).count - 1 == 2)
+        // The `try` that changes them, which the grant check's own precedes.
         guard let saveIndex = script.range(of: save)?.lowerBound,
-              let tryIndex = script.range(of: "try")?.lowerBound else {
+              let changeIndex = script.range(of: "set AppleScript's text item delimiters to \":\"")?.lowerBound,
+              let tryIndex = script.range(of: "try", options: .backwards, range: script.startIndex..<changeIndex)?.lowerBound else {
             Issue.record("status script no longer saves delimiters or opens a try")
             return
         }
         #expect(saveIndex < tryIndex)
     }
 
-    /// This read is the pad's only permission signal, so both `try` blocks have
-    /// to let a denied prompt back out instead of degrading to a blank field.
+    /// This read is the pad's only permission signal, so every `try` block has
+    /// to let a denied prompt back out instead of degrading to a blank field:
+    /// the two around the front app's name, and the grant check ahead of them.
     @Test func keyboardStatusRethrowsPermissionDenial() {
         let script = KeyboardApp().fetchState()
         let tryBlocks = script.components(separatedBy: "end try").count - 1
         let reraises = script.components(separatedBy: "then error errorMessage number errorNumber").count - 1
-        #expect(tryBlocks == 2)
+        #expect(tryBlocks == 3)
         #expect(reraises == tryBlocks)
     }
 }

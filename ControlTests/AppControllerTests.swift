@@ -144,6 +144,37 @@ struct AppControllerTests {
         #expect(controller.states["keyboard"]?.permissionKind == .accessibility)
     }
 
+    /// macOS 27.3 can allow key presses for a list of apps. The pad needs every
+    /// app, and the instructions for widening a grant differ from those for
+    /// making one, so the readout has to say which it is.
+    @Test func limitedSentinelInStatusIsToldApartFromNoAccess() async {
+        let fake = FakeSSHClient()
+        fake.responder = { _, _ in .success(ScriptTokens.accessibilityLimited) }
+        let controller = makeController(fake, platforms: [KeyboardApp()])
+
+        await controller.updateState(for: KeyboardApp(), force: true)
+
+        #expect(controller.states["keyboard"]?.title == "Permissions Required")
+        #expect(controller.states["keyboard"]?.permissionKind == .accessibilityLimited)
+
+        // Not a clean read: the guard stays for the next poll.
+        await controller.updateState(for: KeyboardApp(), force: true)
+        #expect(fake.commands(on: "keyboard").last?.contains("UI elements enabled") == true)
+    }
+
+    /// The control screen's status read only checks. Filing the request is a
+    /// separate, top-level command, since inside a System Events tell it would
+    /// be System Events asking.
+    @Test func requestingAssistiveAccessIsItsOwnCommand() async {
+        let fake = FakeSSHClient()
+        let controller = makeController(fake, platforms: [KeyboardApp()])
+
+        await controller.requestAssistiveAccess()
+
+        #expect(fake.commands(on: "system") == [AssistiveAccessScript.request])
+        #expect(AssistiveAccessScript.request.hasPrefix("run script"))
+    }
+
     /// macOS refuses these with a message matching neither the Automation check
     /// nor a healthy send. Both transports hand it back as `.success` output, so
     /// the real message stands in for both.

@@ -19,7 +19,15 @@ struct ChooseAppsView: View, SSHConnectedView {
     @State private var headerHeight: CGFloat = 0
     @State private var bottomPanelHeight: CGFloat = 0
     @State private var showAppList: Bool = false
-    
+    @State private var showingFullControlInfo = false
+
+    /// The apps to mark, which is none on a Mac that still grants key presses
+    /// with a switch: the marker would warn about a permission it doesn't have.
+    private var fullControlPlatforms: [any AppPlatform] {
+        guard connectionManager.macOSVersion?.usesProtectionOverride == true else { return [] }
+        return availablePlatforms.needingFullControl
+    }
+
     private var availablePlatforms: [any AppPlatform] {
         // Registry order, which the pager shows too, so this list previews it.
         let nonExperimental = platformRegistry.nonExperimentalPlatforms
@@ -68,6 +76,10 @@ struct ChooseAppsView: View, SSHConnectedView {
                                 VStack(alignment: .leading, spacing: 4) {
                                     HStack(spacing: platform.id == "keyboard" ? 4 : 10) {
                                         Text(platform.name)
+                                        if fullControlPlatforms.contains(where: { $0.id == platform.id }) {
+                                            FullControlMarker()
+                                                .padding(.leading, 2)
+                                        }
                                         if platform.experimental {
                                             Image(systemName: "flask.fill")
                                                 .foregroundStyle(.tint)
@@ -152,9 +164,21 @@ struct ChooseAppsView: View, SSHConnectedView {
             .frame(maxWidth:.infinity)
             .multilineTextAlignment(.center)
             .background(GeometryReader {
-                LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .bottom)
-                    .padding(.bottom, -30)
-                    .preference(key: HeaderSizePreferenceKey.self, value: $0.size.height)
+                // Holds dark behind the title, so rows scrolling under it
+                // stay out of its way.
+                LinearGradient(
+                    stops: [
+                        .init(color: .black, location: 0),
+                        .init(color: .black, location: 0.3),
+                        .init(color: .black.opacity(0.85), location: 0.52),
+                        .init(color: .black.opacity(0.6), location: 0.72),
+                        .init(color: .clear, location: 1),
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                .padding(.bottom, -35)
+                .preference(key: HeaderSizePreferenceKey.self, value: $0.size.height)
             })
             .onPreferenceChange(HeaderSizePreferenceKey.self) { value in
                 self.headerHeight = value
@@ -163,22 +187,30 @@ struct ChooseAppsView: View, SSHConnectedView {
             VStack{
                 Spacer()
                 BottomButtonPanel(height: $bottomPanelHeight){
-                    Button(action: {
-                        viewLog("Selected platforms: \(selectedPlatforms)", view: "ChooseAppsView")
-                        onComplete(selectedPlatforms)
-                    }) {
-                        Text(isReconfiguration ? "Update" : "Continue")
-                            .padding(.vertical, 11)
-                            .frame(maxWidth: .infinity)
-                            .glassPillLabel(tint: .accentColor)
-                            .fontWeight(.bold)
-                            .multiblur([(10,0.25), (20,0.85), (50,0.85),  (100,0.85)])
+                    VStack(spacing: 10) {
+                        Button(action: {
+                            viewLog("Selected platforms: \(selectedPlatforms)", view: "ChooseAppsView")
+                            onComplete(selectedPlatforms)
+                        }) {
+                            Text(isReconfiguration ? "Update" : "Continue")
+                                .padding(.vertical, 11)
+                                .frame(maxWidth: .infinity)
+                                .glassPillLabel(tint: .accentColor)
+                                .fontWeight(.bold)
+                                .multiblur([(10,0.25), (20,0.85), (50,0.85),  (100,0.85)])
+                        }
+                        .glassPillButtonStyle()
+                        .frame(maxWidth: .infinity)
+                        .disabled(selectedPlatforms.isEmpty || connectionManager.connectionState != .connected)
+                        .opacity(connectionManager.connectionState == .connected ? 1 : 0.5)
+
+                        if !fullControlPlatforms.isEmpty {
+                            fullControlFootnote
+                                .padding(.top, 8)
+                        }
                     }
-                    .glassPillButtonStyle()
                     .padding()
-                    .frame(maxWidth: .infinity)
-                    .disabled(selectedPlatforms.isEmpty || connectionManager.connectionState != .connected)
-                    .opacity(connectionManager.connectionState == .connected ? 1 : 0.5)
+                    .animation(.spring(), value: fullControlPlatforms.isEmpty)
                 }
             }
         }
@@ -206,6 +238,29 @@ struct ChooseAppsView: View, SSHConnectedView {
             Text(SSHError.timeout.formatError(displayName: displayName).message)
         }
         .alert(isPresented: showingError) { connectionErrorAlert() }
+        .sheet(isPresented: $showingFullControlInfo) {
+            FullControlInfoSheet(platforms: fullControlPlatforms)
+        }
+    }
+
+    /// The marker's legend. One button, so "Learn more" isn't a sliver of a
+    /// tap target.
+    private var fullControlFootnote: some View {
+        Button {
+            showingFullControlInfo = true
+        } label: {
+            (Text(Image(systemName: "exclamationmark.circle.fill"))
+                .foregroundStyle(.orange)
+                + Text(" \(ProtectionOverrideCopy.markerMeaning). ")
+                .foregroundStyle(.secondary)
+                + Text(ProtectionOverrideCopy.markerLearnMore)
+                .foregroundStyle(.tint))
+                .font(.footnote)
+                .multilineTextAlignment(.center)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("\(ProtectionOverrideCopy.markerMeaning). \(ProtectionOverrideCopy.markerLearnMore)")
+        .accessibilityHint("Explains the permission the marked apps need")
     }
 
     /// Selected platforms that are actually in the visible list.

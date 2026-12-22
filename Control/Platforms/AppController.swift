@@ -216,6 +216,12 @@ class AppController: ObservableObject {
                 return
             }
 
+            if trimmed == ScriptTokens.accessibilityLimited {
+                assistiveAccessVerified.remove(platform.id)
+                updateStateIfChanged(platform.id, Self.accessibilityLimitedState)
+                return
+            }
+
             if output.contains("Not authorized to send Apple events") {
                 updateStateIfChanged(platform.id, Self.permissionsRequiredState)
             } else if ScriptTokens.indicatesAssistiveAccessDenied(output) {
@@ -342,6 +348,16 @@ class AppController: ObservableObject {
             // saw this error.
             appControllerLog("❌ Action execution failed: \(error)")
         }
+    }
+
+    /// Runs `AssistiveAccessScript.request` as a command of its own: the
+    /// control screen's status read only ever checks.
+    func requestAssistiveAccess() async {
+        _ = await executeCommand(
+            AssistiveAccessScript.request,
+            channelKey: "system",
+            description: "system: request assistive access"
+        )
     }
 
     /// Enforces `minActionInterval` for the platforms that declare one (TV's
@@ -521,6 +537,14 @@ class AppController: ObservableObject {
         title: "Permissions Required",
         subtitle: "",
         permissionKind: .accessibility
+    )
+
+    /// Assistive access exists but for a list of apps, and this platform acts
+    /// on whatever is in front.
+    private static let accessibilityLimitedState = AppState(
+        title: "Permissions Required",
+        subtitle: "",
+        permissionKind: .accessibilityLimited
     )
 
     private func updateStateIfChanged(_ platformId: String, _ newState: AppState) {

@@ -11,7 +11,7 @@ struct KeyboardApp: AppPlatform {
     let id = "keyboard"
     let name = "Keyboard"
     /// The one platform whose name alone doesn't say what it drives.
-    let listDescription: String? = "Works with whatever app is foregrounded on your Mac."
+    let listDescription: String? = "Acts like an external keyboard to control any app."
     let defaultEnabled = true
     let controlStyle: ControlStyle = .keyPad
     // Deliberately NOT `checksStatusOnlyWhenVisible`: that's for reads that
@@ -29,6 +29,8 @@ struct KeyboardApp: AppPlatform {
 
     /// No app to bring forward, so the permission check must not activate one.
     var targetsFrontmostApp: Bool { true }
+
+    var assistiveAccessNeed: AssistiveAccessNeed { .allApps(device: "keyboard", sends: "key presses") }
 
     /// `errAEEventNotPermitted` — the error a denied Automation prompt raises.
     private static let notAuthorizedErrorNumber = -1743
@@ -53,6 +55,15 @@ struct KeyboardApp: AppPlatform {
     /// ~10 ms against the read's ~13 ms, so the controller drops it once the grant
     /// is confirmed and puts it back if a press is ever refused.
     ///
+    /// `UI elements enabled` never prompts, and with the guard returning early
+    /// no key is ever sent, so macOS would never list sshd-keygen-wrapper under
+    /// Accessibility. The prompting guard asks with `AXIsProcessTrustedWithOptions`
+    /// instead, at top level: inside the tell, System Events would be the asker.
+    ///
+    /// Either guard then asks whether the grant reaches every app: on macOS 27.3
+    /// it can be limited to a list, which passes both checks above while presses
+    /// to any other app are still refused.
+    ///
     /// Delimiters are saved *above* the `try` and restored in both paths: they're
     /// global to the interpreter, and Fast keeps one alive per channel, so an
     /// error between set and restore would leak ":" into every later command —
@@ -60,13 +71,24 @@ struct KeyboardApp: AppPlatform {
     ///
     /// The empty middle field stands in for the absent subtitle: the shared parse
     /// needs three fields before it reads the third.
-    private func statusScript(guardingAssistiveAccess: Bool = true) -> String {
+    private func statusScript(assistiveAccessGuard: AssistiveAccessGuard) -> String {
         let sep = ScriptTokens.fieldSeparator
-        let guardLine = guardingAssistiveAccess
-            ? "\n    if not (UI elements enabled) then return \"\(ScriptTokens.accessibilityRequired)\""
-            : ""
+        let denied = "return \"\(ScriptTokens.accessibilityRequired)\""
+        let limitedCheck = AssistiveAccessScript.limitedGrantCheck(rethrowing: Self.notAuthorizedErrorNumber)
+        var promptLine = ""
+        var guardLines: [String] = []
+        switch assistiveAccessGuard {
+        case .none:
+            break
+        case .check:
+            guardLines = ["if not (UI elements enabled) then \(denied)"] + limitedCheck
+        case .prompt:
+            promptLine = "if not (\(AssistiveAccessScript.request)) then \(denied)\n"
+            guardLines = limitedCheck
+        }
+        let guardBlock = guardLines.map { "\n    " + $0 }.joined()
         return """
-        tell application "System Events"\(guardLine)
+        \(promptLine)tell application "System Events"\(guardBlock)
             set frontApp to ""
             set savedDelims to AppleScript's text item delimiters
             try
@@ -101,11 +123,17 @@ struct KeyboardApp: AppPlatform {
         """
     }
 
-    func fetchState() -> String { statusScript() }
+    private enum AssistiveAccessGuard {
+        case none
+        case check
+        case prompt
+    }
+
+    func fetchState() -> String { statusScript(assistiveAccessGuard: .prompt) }
 
     /// Dropping the guard is the controller's call; see `assistiveAccessVerified`.
     func combinedStatusScript(assumingAssistiveAccess: Bool) -> String {
-        statusScript(guardingAssistiveAccess: !assumingAssistiveAccess)
+        statusScript(assistiveAccessGuard: assumingAssistiveAccess ? .none : .check)
     }
 
     /// Self-contained, not an injected fragment: a key press sends exactly this.
@@ -271,7 +299,7 @@ struct KeyboardApp: AppPlatform {
     /// Unused by the pad. Concatenated rather than injected, since
     /// `executeAction` is a standalone tell block.
     func actionWithStatus(_ action: AppAction) -> String {
-        executeAction(action) + "\n" + statusScript()
+        executeAction(action) + "\n" + statusScript(assistiveAccessGuard: .check)
     }
 
     /// Nothing here plays; the shared parse's boolean would read as "paused".

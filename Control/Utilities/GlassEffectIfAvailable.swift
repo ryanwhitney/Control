@@ -61,23 +61,21 @@ extension View {
     /// Chrome for the app's full-width pill buttons. Untinted = the auth/
     /// permissions/setup CTAs: neutral glass (iOS 26+) or gray bordered over
     /// material (earlier), with an accent label. Tinted = the preference-page
-    /// and notice actions, which keep their own solid color: color-tinted
-    /// glass (iOS 26+, the What's New treatment — a tinted interactive
-    /// glassEffect layered on the glass button style) or the original tinted
-    /// bordered pill (earlier). Pair with `glassPillLabel` inside the label
-    /// so the text follows the tint and dims when disabled.
+    /// and notice actions, which keep their own solid color: dark
+    /// color-tinted glass (iOS 26+) or the original tinted bordered pill
+    /// (earlier). Pair with `glassPillLabel` inside the label so the text
+    /// follows the tint and dims when disabled.
     @ViewBuilder
     func glassPillButtonStyle(tint: Color? = nil) -> some View {
         if #available(iOS 26.0, *) {
             if let tint {
-                // The system glass surface, tinted by a color capsule painted
-                // *behind* it: the glass samples and refracts the capsule, so
-                // it reads as tinted glass. One glass layer only — a tinted
-                // glassEffect stacked on the glass button style is two glass
-                // surfaces sampling each other, which shimmers while the page
-                // scrolls under them.
-                buttonStyle(.glass)
-                    .background(Capsule().fill(tint.opacity(0.45)))
+                // The glass itself carries the color, as an opaque dark shade
+                // of the tint. An opaque glass tint sets the surface tone
+                // outright, independent of what is behind the button and of
+                // how the device renders its glass; a translucent tint, or a
+                // color painted behind clear glass, shifts with both. The
+                // outer `tint` colors the label.
+                buttonStyle(.glass(.regular.tint(tint.mix(with: .black, by: 0.6))))
                     .tint(tint)
             } else {
                 buttonStyle(.glass)

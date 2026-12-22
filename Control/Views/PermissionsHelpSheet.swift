@@ -9,7 +9,7 @@ struct PermissionsHelpSheet: View {
     private var title: String {
         switch kind {
         case .automation: return "Automation permission needed"
-        case .accessibility: return "Accessibility permission needed"
+        case .accessibility, .accessibilityLimited: return "Device Control permission needed"
         }
     }
 
@@ -17,33 +17,36 @@ struct PermissionsHelpSheet: View {
         switch kind {
         case .automation:
             return "Your Mac asks permission for each app Control works with. You only have to do this once."
-        case .accessibility:
-            return "These controls need Accessibility permissions to send key presses to your Mac. You only have to do this once."
+        case .accessibility, .accessibilityLimited:
+            return "These controls need permission to send key presses to your Mac. You only have to do this once."
         }
     }
     
     private var mailSubject: String {
         switch kind {
         case .automation: return "📱 Automation permissions help/question"
-        case .accessibility: return "📱 Accessibility permissions help/question"
+        case .accessibility, .accessibilityLimited: return "📱 Device Control permissions help/question"
         }
     }
 
     /// Emphasis baked in, matching the Remote Login steps.
-    private var steps: [Text] {
-        let openSettings = Text("Open ") + Text("System Settings").bold() + Text(" on your Mac.")
+    private var steps: [HelpSheetStep] {
+        let openSettings = HelpSheetStep(text: Text("Open ") + Text("System Settings").bold() + Text(" on your Mac."))
         switch kind {
         case .automation:
             return [
                 openSettings,
-                Text("Go to ") + Text("Privacy & Security").bold() + Text(", then ") + Text("Automation").bold() + Text("."),
-                Text("Find ") + Text("sshd-keygen-wrapper").bold() + Text(", then turn on the apps you want to control as well as ") + Text("System Events").bold() + Text("."),
+                HelpSheetStep(text: Text("Go to ") + Text("Privacy & Security").bold() + Text(", then ") + Text("Automation").bold() + Text(".")),
+                HelpSheetStep(text: Text("Find ") + Text("sshd-keygen-wrapper").bold() + Text(", then turn on the apps you want to control as well as ") + Text("System Events").bold() + Text(".")),
             ]
-        case .accessibility:
+        case .accessibility, .accessibilityLimited:
             return [
                 openSettings,
-                Text("Go to ") + Text("Privacy & Security").bold() + Text(", then ") + Text("Accessibility").bold() + Text("."),
-                Text("Turn on ") + Text("sshd-keygen-wrapper").bold() + Text("."),
+                HelpSheetStep(
+                    text: Text("Go to ") + Text("Privacy & Security").bold() + Text(", then ") + Text("Device Control and Data Access").bold() + Text("."),
+                    detail: Text("Prior versions of macOS may show this in ") + Text (" Privacy & Security ").bold() + Text(Image(systemName: "chevron.right")).font(.caption2) + Text(" Accessibility").bold()
+                ),
+                HelpSheetStep(text: Text("Turn on ") + Text("sshd-keygen-wrapper").bold() + Text(".")),
             ]
         }
     }
@@ -51,14 +54,27 @@ struct PermissionsHelpSheet: View {
     var body: some View {
         HelpSheet(
             title: title,
-            subtitle: explanation,
-            mailSubject: mailSubject,
-            mailBody: "Let me know what’s happening above and I’ll get back to you as soon as possible. If you’re able to, please also let me know what app you’re trying to control."
+            subtitle: Text(explanation),
+            mail: HelpSheetMail(
+                subject: mailSubject,
+                body: "Let me know what’s happening above and I’ll get back to you as soon as possible. If you’re able to, please also let me know what app you’re trying to control."
+            )
         ) {
             HelpSheetSteps(steps: steps)
         } explainer: {
-            Text("Why **`sshd-keygen-wrapper`**?")
-            Text("Control only runs on your phone, so your Mac can’t permission it by name. `sshd-keygen-wrapper` is the built-in macOS process that Control uses to send commands to your Mac, so that’s what needs permissions enabled.")
+            LauncherNameExplainer()
+        }
+    }
+}
+
+/// Why the Mac's settings name sshd-keygen-wrapper and not Control.
+struct LauncherNameExplainer: View {
+    static let text = Text("Control isn’t installed on your Mac, so macOS can't set permissions for it. **sshd-keygen-wrapper** is the built-in macOS process that Remote Login uses for external connections, so that’s what needs permissions enabled.")
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text("Why **sshd-keygen-wrapper**?")
+            Self.text
         }
     }
 }
