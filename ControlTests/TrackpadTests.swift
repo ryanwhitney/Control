@@ -212,13 +212,17 @@ struct TrackpadGestureTests {
         _ = gestures.update(touches: [a, b], at: 0)
         let ops = gestures.update(touches: [a.offset(dy: 30), b.offset(dy: 30)], at: 0.05)
         let scroll = try #require(ops.first)
-        guard case .scroll(let dx, let dy) = scroll else {
+        guard case .scroll(let dx, let dy, let phase) = scroll else {
             Issue.record("expected a scroll, got \(scroll)")
             return
         }
         #expect(dx == 0)
         #expect(dy > 30, "fingers moving down move the content down, scaled")
-        #expect(gestures.update(touches: [], at: 0.3).isEmpty)
+        #expect(phase == .began)
+        #expect(
+            gestures.update(touches: [], at: 0.3) == [.scroll(dx: 0, dy: 0, phase: .ended), .scroll(dx: 0, dy: 0, phase: .coastEnded)],
+            "no coast follows, and the Mac is told so"
+        )
     }
 
     @Test func theFingerLeftAfterAScrollDoesNotPoint() {
@@ -257,7 +261,7 @@ struct TrackpadGestureTests {
         #expect(!ops.isEmpty)
         var scrolled = 0.0
         for op in ops {
-            guard case .scroll(_, let dy) = op else {
+            guard case .scroll(_, let dy, _) = op else {
                 Issue.record("expected only scrolls, got \(op)")
                 continue
             }
@@ -301,7 +305,275 @@ struct TrackpadGestureTests {
         _ = gestures.update(touches: [a.offset(dy: 20)], at: 0.07)
         #expect(gestures.update(touches: [a.offset(dy: 25), b.offset(dy: 25)], at: 0.09).isEmpty)
         let ops = gestures.update(touches: [a.offset(dy: 35), b.offset(dy: 35)], at: 0.11)
-        #expect(ops == [.scroll(dx: 0, dy: 10 * TrackpadGestures.Tuning().scrollGain)])
+        #expect(ops == [.scroll(dx: 0, dy: 10 * TrackpadGestures.Tuning().scrollGain, phase: .changed)])
+    }
+
+    // MARK: Phases, pinch, rotate, three and four fingers
+
+    @Test func aScrollBeginsGoesOnAndEnds() {
+        var gestures = TrackpadGestures()
+        _ = gestures.update(touches: [a, b], at: 0)
+        var phases: [ScrollPhase] = []
+        for step in 1...4 {
+            let dy = CGFloat(step) * 10
+            for case .scroll(_, _, let phase) in gestures.update(touches: [a.offset(dy: dy), b.offset(dy: dy)], at: Double(step) * 0.02) {
+                phases.append(phase)
+            }
+        }
+        for case .scroll(_, _, let phase) in gestures.update(touches: [], at: 0.5) { phases.append(phase) }
+        #expect(phases == [.began, .changed, .changed, .changed, .ended, .coastEnded])
+    }
+
+    @Test func aCoastBeginsRunsAndEnds() {
+        var gestures = TrackpadGestures()
+        var time = flick(&gestures)
+        time += 0.008
+        #expect(gestures.update(touches: [], at: time) == [.scroll(dx: 0, dy: 0, phase: .ended)])
+        var phases: [ScrollPhase] = []
+        var frames = 0
+        while gestures.coastVelocity != nil, frames < 2000 {
+            time += 1.0 / 120
+            for case .scroll(_, _, let phase) in gestures.coast(at: time) { phases.append(phase) }
+            frames += 1
+        }
+        #expect(phases.first == .coastBegan)
+        #expect(phases.last == .coastEnded)
+        #expect(phases.dropFirst().dropLast().allSatisfy { $0 == .coasting })
+        #expect(phases.count > 10)
+    }
+
+    @Test func aTouchThatCatchesACoastEndsIt() {
+        var gestures = TrackpadGestures()
+        var time = flick(&gestures)
+        time += 0.008
+        _ = gestures.update(touches: [], at: time)
+        _ = gestures.coast(at: time + 0.01)
+        #expect(gestures.update(touches: [a], at: time + 0.05) == [.scroll(dx: 0, dy: 0, phase: .coastEnded)])
+        #expect(gestures.coastVelocity == nil)
+    }
+
+    /// The Mac's own views are gliding from the moment the fingers lift.
+    @Test func aTouchBeforeTheCoastsFirstStepStillEndsIt() {
+        var gestures = TrackpadGestures()
+        var time = flick(&gestures)
+        time += 0.008
+        _ = gestures.update(touches: [], at: time)
+        #expect(gestures.update(touches: [a], at: time + 0.004) == [.scroll(dx: 0, dy: 0, phase: .coastEnded)])
+    }
+
+    @Test func cancellingMidScrollEndsIt() {
+        var gestures = TrackpadGestures()
+        _ = gestures.update(touches: [a, b], at: 0)
+        _ = gestures.update(touches: [a.offset(dy: 20), b.offset(dy: 20)], at: 0.05)
+        #expect(gestures.cancel() == [.scroll(dx: 0, dy: 0, phase: .ended), .scroll(dx: 0, dy: 0, phase: .coastEnded)])
+        #expect(gestures.cancel().isEmpty)
+    }
+
+    /// Everything the pinch sent, compounded as the Mac compounds it.
+    private func zoom(_ ops: [PointerOp]) -> Double {
+        var scale = 1.0
+        for case .magnify(let amount, _) in ops { scale *= 1 + amount }
+        return scale
+    }
+
+    @Test func fingersMovingApartZoomIn() {
+        var gestures = TrackpadGestures()
+        _ = gestures.update(touches: [a, b], at: 0)
+        var ops: [PointerOp] = []
+        for step in 1...6 {
+            let out = CGFloat(step) * 5
+            ops += gestures.update(touches: [a.offset(dx: -out), b.offset(dx: out)], at: Double(step) * 0.016)
+        }
+        #expect(ops.first.map { if case .magnify(_, .began) = $0 { return true } else { return false } } == true)
+        #expect(!ops.contains { if case .scroll = $0 { return true } else { return false } })
+        // 60pt apart to 120pt apart.
+        #expect(abs(zoom(ops) - 2) < 0.001)
+        #expect(gestures.update(touches: [], at: 0.3) == [.magnify(0, phase: .ended)])
+    }
+
+    @Test func fingersMovingTogetherZoomOut() {
+        var gestures = TrackpadGestures()
+        let far = a.offset(dx: 160)
+        _ = gestures.update(touches: [a, far], at: 0)
+        var ops: [PointerOp] = []
+        for step in 1...8 {
+            let inward = CGFloat(step) * 5
+            ops += gestures.update(touches: [a.offset(dx: inward), far.offset(dx: -inward)], at: Double(step) * 0.016)
+        }
+        #expect(abs(zoom(ops) - 0.5) < 0.001)
+    }
+
+    /// A thumb held still and a finger drawn away from it.
+    @Test func aPinchWithOneFingerStillZooms() {
+        var gestures = TrackpadGestures()
+        _ = gestures.update(touches: [a, b], at: 0)
+        var ops: [PointerOp] = []
+        for step in 1...8 {
+            ops += gestures.update(touches: [a, b.offset(dx: CGFloat(step) * 5)], at: Double(step) * 0.016)
+        }
+        #expect(abs(zoom(ops) - 100.0 / 60) < 0.001)
+        #expect(!ops.contains { if case .scroll = $0 { return true } else { return false } })
+    }
+
+    @Test func aPinchIsTheSameWhicheverFingerIsListedFirst() {
+        var gestures = TrackpadGestures()
+        _ = gestures.update(touches: [b, a], at: 0)
+        var ops: [PointerOp] = []
+        for step in 1...6 {
+            let out = CGFloat(step) * 5
+            ops += gestures.update(touches: [b.offset(dx: out), a.offset(dx: -out)], at: Double(step) * 0.016)
+        }
+        #expect(abs(zoom(ops) - 2) < 0.001)
+    }
+
+    /// Fingers side by side, both going down, one a little behind the other:
+    /// what a scroll really looks like.
+    @Test func aScrollWithUnevenFingersStillScrolls() {
+        var gestures = TrackpadGestures()
+        _ = gestures.update(touches: [a, b], at: 0)
+        var ops: [PointerOp] = []
+        for step in 1...6 {
+            let dy = CGFloat(step) * 6
+            ops += gestures.update(touches: [a.offset(dy: dy), b.offset(dx: 1, dy: dy - 4)], at: Double(step) * 0.016)
+        }
+        #expect(ops.allSatisfy { if case .scroll = $0 { return true } else { return false } })
+        #expect(!ops.isEmpty)
+    }
+
+    /// Sideways along the line between the fingers, the direction a pinch
+    /// also moves in.
+    @Test func aSidewaysScrollIsNotAPinch() {
+        var gestures = TrackpadGestures()
+        _ = gestures.update(touches: [a, b], at: 0)
+        var ops: [PointerOp] = []
+        for step in 1...6 {
+            let dx = CGFloat(step) * 6
+            ops += gestures.update(touches: [a.offset(dx: dx), b.offset(dx: dx + 3)], at: Double(step) * 0.016)
+        }
+        #expect(ops.allSatisfy { if case .scroll = $0 { return true } else { return false } })
+        #expect(!ops.isEmpty)
+    }
+
+    @Test func fingersTurningAboutEachOtherRotate() {
+        var gestures = TrackpadGestures()
+        _ = gestures.update(touches: [a, b], at: 0)
+        var turned = 0.0
+        var ops: [PointerOp] = []
+        // The right finger goes up the screen and the left one down:
+        // counter-clockwise, which the Mac counts as positive.
+        for step in 1...10 {
+            let angle = Double(step) * 3 * .pi / 180
+            let centre = CGPoint(x: 130, y: 100)
+            let right = CGPoint(x: centre.x + 30 * cos(angle), y: centre.y - 30 * sin(angle))
+            let left = CGPoint(x: centre.x - 30 * cos(angle), y: centre.y + 30 * sin(angle))
+            ops += gestures.update(touches: [left, right], at: Double(step) * 0.016)
+        }
+        for case .rotate(let degrees, _) in ops { turned += degrees }
+        #expect(abs(turned - 30) < 0.01)
+        #expect(ops.first.map { if case .rotate(_, .began) = $0 { return true } else { return false } } == true)
+        #expect(!ops.contains { if case .scroll = $0 { return true } else { return false } })
+        #expect(gestures.update(touches: [], at: 0.3) == [.rotate(0, phase: .ended)])
+    }
+
+    @Test func liftingOneFingerEndsAPinchAndTheOtherDoesNotPoint() {
+        var gestures = TrackpadGestures()
+        _ = gestures.update(touches: [a, b], at: 0)
+        for step in 1...6 {
+            let out = CGFloat(step) * 5
+            _ = gestures.update(touches: [a.offset(dx: -out), b.offset(dx: out)], at: Double(step) * 0.016)
+        }
+        #expect(gestures.update(touches: [a.offset(dx: -30)], at: 0.2) == [.magnify(0, phase: .ended)])
+        #expect(gestures.update(touches: [a.offset(dx: 40)], at: 0.3).isEmpty)
+        #expect(gestures.update(touches: [], at: 0.4).isEmpty)
+    }
+
+    @Test func aGestureThatHasSettledTakesNoMoreFingers() {
+        var gestures = TrackpadGestures()
+        _ = gestures.update(touches: [a, b], at: 0)
+        #expect(!gestures.isCommitted)
+        _ = gestures.update(touches: [a.offset(dy: 20), b.offset(dy: 20)], at: 0.05)
+        #expect(gestures.isCommitted)
+        _ = gestures.update(touches: [], at: 0.2)
+        #expect(!gestures.isCommitted)
+    }
+
+    private var c: CGPoint { CGPoint(x: 220, y: 100) }
+    private var d: CGPoint { CGPoint(x: 280, y: 100) }
+
+    @Test func threeFingersDragWhereTheMacsTrackpadDoes() {
+        var gestures = TrackpadGestures()
+        gestures.threeFingerDrags = true
+        _ = gestures.update(touches: [a, b, c], at: 0)
+        let started = gestures.update(touches: [a.offset(dx: 20), b.offset(dx: 20), c.offset(dx: 20)], at: 0.1)
+        #expect(started.first == .press)
+        #expect(gestures.isDragging)
+        let moved = gestures.update(touches: [a.offset(dx: 40), b.offset(dx: 40), c.offset(dx: 40)], at: 0.12)
+        if case .move(let dx, _)? = moved.first { #expect(dx > 0) } else { Issue.record("expected a move, got \(moved)") }
+        // Fingers leave one by one; the button lifts with the last.
+        #expect(gestures.update(touches: [a.offset(dx: 40), b.offset(dx: 40)], at: 0.2).isEmpty)
+        #expect(gestures.update(touches: [a.offset(dx: 40)], at: 0.22).isEmpty)
+        #expect(gestures.update(touches: [], at: 0.25) == [.release])
+    }
+
+    @Test func threeFingersUpOpenMissionControlOnce() {
+        var gestures = TrackpadGestures()
+        _ = gestures.update(touches: [a, b, c], at: 0)
+        var ops: [PointerOp] = []
+        for step in 1...10 {
+            let up = -CGFloat(step) * 10
+            ops += gestures.update(touches: [a.offset(dy: up), b.offset(dy: up), c.offset(dy: up)], at: 0.06 + Double(step) * 0.016)
+        }
+        ops += gestures.update(touches: [], at: 0.5)
+        #expect(ops == [.missionControl])
+    }
+
+    @Test func fourFingersUpOpenMissionControlEvenWhereThreeDrag() {
+        var gestures = TrackpadGestures()
+        gestures.threeFingerDrags = true
+        _ = gestures.update(touches: [a, b, c, d], at: 0)
+        var ops: [PointerOp] = []
+        for step in 1...10 {
+            let up = -CGFloat(step) * 10
+            ops += gestures.update(touches: [a, b, c, d].map { $0.offset(dy: up) }, at: 0.06 + Double(step) * 0.016)
+        }
+        ops += gestures.update(touches: [], at: 0.5)
+        #expect(ops == [.missionControl])
+    }
+
+    @Test func threeFingersSidewaysOrDownDoNothing() {
+        for (dx, dy) in [(80.0, 0.0), (-80.0, 0.0), (0.0, 80.0)] {
+            var gestures = TrackpadGestures()
+            _ = gestures.update(touches: [a, b, c], at: 0)
+            var ops: [PointerOp] = []
+            for step in 1...8 {
+                let f = CGFloat(step) / 8
+                ops += gestures.update(touches: [a, b, c].map { $0.offset(dx: dx * f, dy: dy * f) }, at: 0.06 + Double(step) * 0.016)
+            }
+            ops += gestures.update(touches: [], at: 0.5)
+            #expect(ops.isEmpty, "moved \(dx), \(dy): \(ops)")
+        }
+    }
+
+    @Test func aThreeFingerTapDoesNothing() {
+        var gestures = TrackpadGestures()
+        _ = gestures.update(touches: [a, b, c], at: 0)
+        #expect(gestures.update(touches: [], at: 0.1).isEmpty)
+    }
+
+    /// The third finger of a hand can be a frame behind the other two.
+    @Test func threeFingersLandingOneAfterAnotherStillDrag() {
+        var gestures = TrackpadGestures()
+        gestures.threeFingerDrags = true
+        _ = gestures.update(touches: [a], at: 0)
+        _ = gestures.update(touches: [a, b], at: 0.016)
+        _ = gestures.update(touches: [a, b, c], at: 0.032)
+        var ops: [PointerOp] = []
+        for step in 1...8 {
+            let dx = CGFloat(step) * 5
+            ops += gestures.update(touches: [a, b, c].map { $0.offset(dx: dx) }, at: 0.032 + Double(step) * 0.016)
+        }
+        #expect(ops.first == .press)
+        #expect(!ops.contains { if case .scroll = $0 { return true } else { return false } })
     }
 
     private func flick(_ gestures: inout TrackpadGestures) -> Double {
@@ -320,7 +592,7 @@ struct TrackpadGestureTests {
         var gestures = TrackpadGestures()
         let time = flick(&gestures)
         #expect(gestures.update(touches: [a.offset(dy: 120)], at: time + 0.008).isEmpty)
-        #expect(gestures.update(touches: [], at: time + 0.03).isEmpty)
+        #expect(gestures.update(touches: [], at: time + 0.03) == [.scroll(dx: 0, dy: 0, phase: .ended)])
         #expect(gestures.coastVelocity != nil)
     }
 
@@ -349,11 +621,64 @@ struct TrackpadGestureTests {
         var frames = 0
         while gestures.coastVelocity != nil, frames < 1000 {
             time += 1.0 / 60
-            for case .scroll(_, let dy) in gestures.coast(at: time) { coasted += dy }
+            for case .scroll(_, let dy, _) in gestures.coast(at: time) { coasted += dy }
             frames += 1
         }
         #expect(coasted > 0)
         #expect(frames < 1000, "the coast must end")
+    }
+
+    /// Figures from AppKit's own momentum calculator on macOS 27.3.
+    @Test(arguments: [
+        (250.0, 24.80, 0.397), (1000.0, 157.49, 0.630), (4000.0, 1000.0, 1.0), (8000.0, 2519.84, 1.260),
+    ])
+    func aGlideGoesAsFarAndAsLongAsTheMacs(speed: Double, distance: Double, duration: Double) {
+        let glide = ScrollGlide(velocity: CGVector(dx: 0, dy: -speed))
+        #expect(abs(glide.distance.dy + distance) < 0.01)
+        #expect(glide.travelled(after: duration + 0.001) == glide.distance)
+        #expect(abs(glide.travelled(after: duration - 0.01).dy) < abs(glide.distance.dy))
+        #expect(glide.velocity(after: 0) == glide.velocity)
+        #expect(glide.velocity(after: duration + 0.001) == .zero)
+    }
+
+    @Test func aGlideFollowsTheMacsCurve() {
+        let glide = ScrollGlide(velocity: CGVector(dx: 0, dy: 4000))
+        for (elapsed, reached) in [(0.05, 185.5), (0.1, 343.9), (0.2, 590.4), (0.4, 870.4), (0.8, 998.4)] {
+            #expect(abs(glide.travelled(after: elapsed).dy - reached) < 0.05)
+        }
+    }
+
+    @Test func aDiagonalGlideRunsEachDirectionByItself() {
+        let glide = ScrollGlide(velocity: CGVector(dx: 1000, dy: 3000))
+        #expect(abs(glide.distance.dx - 157.5) < 0.05)
+        #expect(abs(glide.distance.dy - 681.4) < 0.05)
+    }
+
+    @Test func aCoastCoversTheGlidesWholeDistance() throws {
+        var gestures = TrackpadGestures()
+        var time = flick(&gestures) + 0.008
+        _ = gestures.update(touches: [], at: time)
+        let glide = ScrollGlide(velocity: try #require(gestures.coastVelocity))
+        var coasted = 0.0
+        while gestures.coastVelocity != nil, time < 10 {
+            time += 1.0 / 120
+            for case .scroll(_, let dy, _) in gestures.coast(at: time) { coasted += dy }
+        }
+        #expect(abs(coasted - glide.distance.dy) < 0.5)
+    }
+
+    /// A frame that comes late makes up the ground: the glide ends where
+    /// and when it would have.
+    @Test func aCoastKeepsToItsCurveAcrossAStall() throws {
+        var gestures = TrackpadGestures()
+        let lift = flick(&gestures) + 0.008
+        _ = gestures.update(touches: [], at: lift)
+        let glide = ScrollGlide(velocity: try #require(gestures.coastVelocity))
+        var coasted = 0.0
+        for elapsed in [0.01, 0.02, 0.3] {
+            for case .scroll(_, let dy, _) in gestures.coast(at: lift + elapsed) { coasted += dy }
+        }
+        #expect(abs(coasted - glide.travelled(after: 0.3).dy) < 0.001)
     }
 
     @Test func aStoppedScrollDoesNotCoast() {
@@ -442,7 +767,7 @@ struct TrackpadGestureTests {
             var total = 0.0
             for frame in 1...12 {
                 let dy = speed * CGFloat(frame) / 60
-                for case .scroll(_, let sent) in gestures.update(touches: [a.offset(dy: dy), b.offset(dy: dy)], at: Double(frame) / 60) {
+                for case .scroll(_, let sent, _) in gestures.update(touches: [a.offset(dy: dy), b.offset(dy: dy)], at: Double(frame) / 60) {
                     total += sent
                 }
             }
@@ -462,7 +787,7 @@ struct TrackpadGestureTests {
         var last = 0.0
         for frame in 1...8 {
             let dy = CGFloat(frame) * 25
-            for case .scroll(_, let sent) in gestures.update(touches: [a.offset(dy: dy), b.offset(dy: dy)], at: Double(frame) / 60) { last = sent }
+            for case .scroll(_, let sent, _) in gestures.update(touches: [a.offset(dy: dy), b.offset(dy: dy)], at: Double(frame) / 60) { last = sent }
         }
         _ = gestures.update(touches: [], at: 8.0 / 60 + 0.008)
         let coast = try #require(gestures.coastVelocity)
@@ -591,11 +916,11 @@ struct TrackpadTouchAdmissionTests {
         #expect(admission.active == [2])
     }
 
-    @Test func aThirdFingerIsLeftOutForAsLongAsItIsDown() {
+    @Test func aLateThirdFingerIsLeftOutForAsLongAsItIsDown() {
         var admission = TrackpadTouchAdmission<Int>()
         admission.began([(1, .surface)], at: 0)
         admission.began([(2, .surface)], at: 0.03)
-        admission.began([(3, .surface)], at: 0.06)
+        admission.began([(3, .surface)], at: 0.5)
         #expect(admission.active == [1, 2])
         #expect(admission.extra == [3])
         #expect(admission.claims(onSurface: false))
@@ -619,11 +944,25 @@ struct TrackpadTouchAdmissionTests {
         #expect(admission.extra.isEmpty)
     }
 
-    @Test func threeLandingAtOnceLeavesOneOut() {
+    /// The fingers of one hand, for a three- or four-finger gesture.
+    @Test func threeOrFourLandingTogetherAllCount() {
         var admission = TrackpadTouchAdmission<Int>()
-        admission.began([(1, .surface), (2, .surface), (3, .surface)], at: 0)
-        #expect(admission.active.count == 2)
-        #expect(admission.extra.count == 1)
+        admission.began([(1, .surface), (2, .surface)], at: 0)
+        admission.began([(3, .surface)], at: 0.04)
+        admission.began([(4, .beside)], at: 0.09)
+        #expect(admission.active == [1, 2, 3, 4])
+        admission.began([(5, .surface)], at: 0.1)
+        #expect(admission.extra == [5])
+    }
+
+    /// Two fingers already scrolling: a third isn't part of that, however
+    /// soon it lands.
+    @Test func aThirdFingerIsLeftOutOnceTheGestureHasSettled() {
+        var admission = TrackpadTouchAdmission<Int>()
+        admission.began([(1, .surface), (2, .surface)], at: 0)
+        admission.began([(3, .surface)], at: 0.05, most: 2)
+        #expect(admission.active == [1, 2])
+        #expect(admission.extra == [3])
     }
 
     @Test func liftingAndCancelling() {
@@ -673,10 +1012,12 @@ struct PointerScriptTests {
     @Test func opsBecomeOneLineOfCalls() {
         var held = false
         var remainder: (dx: Double, dy: Double) = (0, 0)
+        var open = OpenGestures()
         let line = PointerScript.line(
             for: [.move(dx: 1.5, dy: -2), .click(.left, count: 2), .click(.right, count: 1)],
             held: &held,
-            scrollRemainder: &remainder
+            scrollRemainder: &remainder,
+            open: &open
         )
         #expect(line == "TP.m(1.50,-2.00,0);TP.c(0,2);TP.c(1,1)")
     }
@@ -684,10 +1025,11 @@ struct PointerScriptTests {
     @Test func movesDuringADragPostAsDrags() {
         var held = false
         var remainder: (dx: Double, dy: Double) = (0, 0)
-        let first = PointerScript.line(for: [.press, .move(dx: 3, dy: 0)], held: &held, scrollRemainder: &remainder)
+        var open = OpenGestures()
+        let first = PointerScript.line(for: [.press, .move(dx: 3, dy: 0)], held: &held, scrollRemainder: &remainder, open: &open)
         #expect(first == "TP.b(1);TP.m(3.00,0.00,1)")
         #expect(held)
-        let second = PointerScript.line(for: [.move(dx: 1, dy: 1), .release, .move(dx: 1, dy: 0)], held: &held, scrollRemainder: &remainder)
+        let second = PointerScript.line(for: [.move(dx: 1, dy: 1), .release, .move(dx: 1, dy: 0)], held: &held, scrollRemainder: &remainder, open: &open)
         #expect(second == "TP.m(1.00,1.00,1);TP.b(0);TP.m(1.00,0.00,0)")
         #expect(!held)
     }
@@ -695,16 +1037,79 @@ struct PointerScriptTests {
     @Test func scrollFractionsCarryOver() {
         var held = false
         var remainder: (dx: Double, dy: Double) = (0, 0)
-        #expect(PointerScript.line(for: [.scroll(dx: 0, dy: 0.6)], held: &held, scrollRemainder: &remainder) == nil)
-        #expect(PointerScript.line(for: [.scroll(dx: 0, dy: 0.6)], held: &held, scrollRemainder: &remainder) == "TP.s(0,1)")
+        var open = OpenGestures()
+        #expect(PointerScript.line(for: [.scroll(dx: 0, dy: 0.6, phase: .began)], held: &held, scrollRemainder: &remainder, open: &open) == nil)
+        #expect(
+            PointerScript.line(for: [.scroll(dx: 0, dy: 0.6, phase: .changed)], held: &held, scrollRemainder: &remainder, open: &open) == "TP.s(0,1,1,0)",
+            "the first whole pixel is what begins the scroll"
+        )
         #expect(abs(remainder.dy - 0.2) < 0.0001)
-        #expect(PointerScript.line(for: [.scroll(dx: -2.5, dy: 0)], held: &held, scrollRemainder: &remainder) == "TP.s(-2,0)")
+        #expect(PointerScript.line(for: [.scroll(dx: -2.5, dy: 0, phase: .changed)], held: &held, scrollRemainder: &remainder, open: &open) == "TP.s(-2,0,2,0)")
+    }
+
+    @Test func aScrollSaysWhereItIsInItsLife() {
+        var held = false
+        var remainder: (dx: Double, dy: Double) = (0, 0)
+        var open = OpenGestures()
+        let ops: [PointerOp] = [
+            .scroll(dx: 0, dy: 12, phase: .began), .scroll(dx: 3, dy: 4, phase: .changed), .scroll(dx: 0, dy: 0, phase: .ended),
+            .scroll(dx: 0, dy: 9, phase: .coastBegan), .scroll(dx: 0, dy: 5, phase: .coasting), .scroll(dx: 0, dy: 0, phase: .coastEnded),
+        ]
+        let line = PointerScript.line(for: ops, held: &held, scrollRemainder: &remainder, open: &open)
+        #expect(line == "TP.s(0,12,1,0);TP.s(3,4,2,0);TP.s(0,0,4,0);TP.s(0,9,0,1);TP.s(0,5,0,2);TP.s(0,0,0,3)")
+        #expect(open.isEmpty)
+    }
+
+    /// The Mac never heard it begin, so the first step it hears has to.
+    @Test func aStepWithNoBeginningBeginsTheGesture() {
+        var held = false
+        var remainder: (dx: Double, dy: Double) = (0, 0)
+        var open = OpenGestures()
+        #expect(PointerScript.line(for: [.scroll(dx: 0, dy: 5, phase: .changed)], held: &held, scrollRemainder: &remainder, open: &open) == "TP.s(0,5,1,0)")
+        #expect(PointerScript.line(for: [.magnify(0.02, phase: .changed)], held: &held, scrollRemainder: &remainder, open: &open) == "TP.g(8,0,1);TP.g(8,0.02000,2)")
+        #expect(PointerScript.line(for: [.rotate(0, phase: .ended)], held: &held, scrollRemainder: &remainder, open: &open) == nil, "nothing to end")
+        #expect(PointerScript.line(for: [.scroll(dx: 0, dy: 0, phase: .ended)], held: &held, scrollRemainder: &remainder, open: &open) == "TP.s(0,0,4,0)")
+        #expect(
+            PointerScript.line(for: [.scroll(dx: 0, dy: 0, phase: .coastEnded)], held: &held, scrollRemainder: &remainder, open: &open) == "TP.s(0,0,0,3)",
+            "a coast's end goes even with none begun: it stops a scroll view's own glide"
+        )
+    }
+
+    @Test func pinchRotateAndMissionControlBecomeCalls() {
+        var held = false
+        var remainder: (dx: Double, dy: Double) = (0, 0)
+        var open = OpenGestures()
+        let line = PointerScript.line(
+            for: [.magnify(0.1, phase: .began), .magnify(-0.004, phase: .changed), .magnify(0, phase: .ended),
+                  .rotate(2.5, phase: .began), .rotate(0, phase: .ended), .missionControl],
+            held: &held,
+            scrollRemainder: &remainder,
+            open: &open
+        )
+        #expect(line == "TP.g(8,0,1);TP.g(8,0.10000,2);TP.g(8,-0.00400,2);TP.g(8,0,4);TP.g(5,0,1);TP.g(5,2.50000,2);TP.g(5,0,4);TP.mc()")
+    }
+
+    @Test func stepsOfOneGestureMerge() {
+        let began = PointerOp.scroll(dx: 1, dy: 2, phase: .began)
+        #expect(began.merged(with: .scroll(dx: 1, dy: 1, phase: .changed)) == .scroll(dx: 2, dy: 3, phase: .began))
+        #expect(began.merged(with: .scroll(dx: 0, dy: 0, phase: .ended)) == nil, "an ending is never folded away")
+        #expect(PointerOp.scroll(dx: 0, dy: 0, phase: .ended).merged(with: .scroll(dx: 1, dy: 1, phase: .coastBegan)) == nil)
+        #expect(PointerOp.scroll(dx: 1, dy: 0, phase: .changed).merged(with: .scroll(dx: 1, dy: 0, phase: .coasting)) == nil)
+        let zoom = PointerOp.magnify(0.1, phase: .changed).merged(with: .magnify(0.1, phase: .changed))
+        guard case .magnify(let amount, .changed)? = zoom else {
+            Issue.record("expected a merged zoom, got \(String(describing: zoom))")
+            return
+        }
+        #expect(abs(amount - 0.21) < 1e-9, "two steps of a tenth compound")
+        #expect(PointerOp.rotate(2, phase: .began).merged(with: .rotate(3, phase: .changed)) == .rotate(5, phase: .began))
+        #expect(PointerOp.magnify(0, phase: .ended).merged(with: .magnify(0.1, phase: .changed)) == nil)
     }
 
     @Test func numbersUseAPeriodWhateverTheLocale() {
         var held = false
         var remainder: (dx: Double, dy: Double) = (0, 0)
-        let line = PointerScript.line(for: [.move(dx: 0.25, dy: 10)], held: &held, scrollRemainder: &remainder)
+        var open = OpenGestures()
+        let line = PointerScript.line(for: [.move(dx: 0.25, dy: 10)], held: &held, scrollRemainder: &remainder, open: &open)
         #expect(line == "TP.m(0.25,10.00,0)")
     }
 
@@ -924,6 +1329,62 @@ struct RemotePointerTests {
         #expect(recorder.scripts.count == 3, "it landed, so it isn't sent again")
     }
 
+    /// The Mac may have heard the scroll begin and not end, which would hold
+    /// an app mid-bounce.
+    @Test func aScrollLostMidwayIsEndedAndBegunAgain() async {
+        let recorder = Recorder()
+        let clock = Clock()
+        let pointer = makePointer(clock)
+        pointer.send([.scroll(dx: 0, dy: 10, phase: .began)], keepsState: true, via: recorder.run)
+        await settle()
+        recorder.replies = [.failure(SSHError.timeout)]
+        clock.nextFrame()
+        pointer.send([.scroll(dx: 0, dy: 5, phase: .changed)], keepsState: true, via: recorder.run)
+        await settle()
+        clock.nextFrame()
+        pointer.send([.scroll(dx: 0, dy: 7, phase: .changed)], keepsState: true, via: recorder.run)
+        await settle()
+        #expect(recorder.scripts.count == 3)
+        #expect(recorder.scripts[2].hasSuffix("TP.s(0,0,4,0);TP.s(0,0,0,3);TP.s(0,7,1,0)"), "got \(recorder.scripts[2].suffix(60))")
+    }
+
+    /// Nothing more comes from the fingers, so nothing else would carry it.
+    @Test(arguments: [true, false])
+    func aLostEndingGoesAgainOnItsOwn(_ keepsState: Bool) async {
+        let recorder = Recorder()
+        let clock = Clock()
+        let pointer = makePointer(clock)
+        pointer.send([.magnify(0.1, phase: .began)], keepsState: keepsState, via: recorder.run)
+        await settle()
+        recorder.replies = [.failure(SSHError.timeout)]
+        clock.nextFrame()
+        pointer.send([.magnify(0, phase: .ended)], keepsState: keepsState, via: recorder.run)
+        await settle()
+        clock.nextFrame()
+        pointer.pump()
+        await settle()
+        #expect(recorder.scripts.count == 3)
+        #expect(recorder.scripts[2].hasSuffix("TP.g(8,0,4)"))
+        clock.nextFrame()
+        pointer.pump()
+        await settle()
+        #expect(recorder.scripts.count == 3, "it landed, so it isn't sent again")
+    }
+
+    @Test func gestureStepsMergeBetweenSendsButEndingsDoNot() async {
+        let recorder = Recorder()
+        let clock = Clock()
+        let pointer = makePointer(clock)
+        pointer.send([.move(dx: 1, dy: 0)], keepsState: true, via: recorder.run)
+        pointer.send([.scroll(dx: 0, dy: 4, phase: .began), .scroll(dx: 0, dy: 3, phase: .changed)], keepsState: true, via: recorder.run)
+        pointer.send([.scroll(dx: 0, dy: 0, phase: .ended), .scroll(dx: 0, dy: 6, phase: .coastBegan), .scroll(dx: 0, dy: 5, phase: .coasting)], keepsState: true, via: recorder.run)
+        await settle()
+        clock.nextFrame()
+        pointer.pump()
+        await settle()
+        #expect(recorder.scripts.last == "TP.s(0,7,1,0);TP.s(0,0,4,0);TP.s(0,11,0,1)")
+    }
+
     /// Compatibility builds a fresh interpreter per command and sends one at
     /// a time; the same recovery has to hold there.
     @Test func aLostReleaseGoesAgainOnCompatibilityToo() async {
@@ -1040,10 +1501,10 @@ struct StreamingPointerTests {
         opener.lineHandlers[0]("r")
         await settle()
         #expect(pointer.send([.move(dx: 1.5, dy: -2), .click(.right, count: 1)], at: 2.5, via: opener.open))
-        #expect(pointer.send([.press, .scroll(dx: 0, dy: 3), .release], at: 2.6, via: opener.open))
+        #expect(pointer.send([.press, .scroll(dx: 0, dy: 3, phase: .changed), .release], at: 2.6, via: opener.open))
         let stream = try #require(opener.streams.first)
         #expect(opener.streams.count == 1)
-        #expect(stream.written == "m 2500.0 1.50 -2.00\nc 2500.0 1 1\nd 2600.0\ns 2600.0 0.00 3.00\nu 2600.0\n")
+        #expect(stream.written == "m 2500.0 1.50 -2.00\nc 2500.0 1 1\nd 2600.0\ns 2600.0 0.00 3.00 2\nu 2600.0\n")
     }
 
     @Test func aStreamReplacedMidDragHearsTheButtonFirst() async throws {
@@ -1103,18 +1564,43 @@ struct StreamingPointerTests {
         #expect(try #require(opener.streams.last).written == "c 1000.0 0 1\n")
     }
 
+    @Test func gesturesGoAsLinesWithTheirPhase() async throws {
+        let opener = Opener()
+        let pointer = StreamingPointer()
+        pointer.prepare(via: opener.open)
+        opener.lineHandlers[0]("r")
+        await settle()
+        _ = pointer.send([.scroll(dx: 0, dy: 3, phase: .began), .scroll(dx: 0, dy: 0, phase: .ended)], at: 1, via: opener.open)
+        _ = pointer.send([.scroll(dx: 2, dy: 0, phase: .coastBegan), .scroll(dx: 1, dy: 0, phase: .coasting), .scroll(dx: 0, dy: 0, phase: .coastEnded)], at: 1.1, via: opener.open)
+        _ = pointer.send([.magnify(0.0125, phase: .began), .magnify(0, phase: .ended)], at: 1.2, via: opener.open)
+        _ = pointer.send([.rotate(-1.5, phase: .changed), .missionControl], at: 1.3, via: opener.open)
+        let stream = try #require(opener.streams.first)
+        #expect(stream.written == """
+            s 1000.0 0.00 3.00 1
+            s 1000.0 0.00 0.00 4
+            s 1100.0 2.00 0.00 5
+            s 1100.0 1.00 0.00 6
+            s 1100.0 0.00 0.00 7
+            z 1200.0 0.01250 1
+            z 1200.0 0.00000 4
+            o 1300.0 -1.50000 2
+            x 1300.0
+
+            """)
+    }
+
     @Test func touchesBeforeTheMacIsReadyGoAsOneCatchUp() async throws {
         let opener = Opener()
         let pointer = StreamingPointer(now: { 9 })
         pointer.prepare(via: opener.open)
         _ = pointer.send([.move(dx: 1, dy: 2), .move(dx: 3, dy: -1)], at: 1, via: opener.open)
         _ = pointer.send([.move(dx: 1, dy: 0), .click(.left, count: 1)], at: 1.1, via: opener.open)
-        _ = pointer.send([.scroll(dx: 0, dy: 4), .scroll(dx: 0, dy: 1), .move(dx: 2, dy: 2)], at: 1.2, via: opener.open)
+        _ = pointer.send([.scroll(dx: 0, dy: 4, phase: .began), .scroll(dx: 0, dy: 1, phase: .changed), .move(dx: 2, dy: 2)], at: 1.2, via: opener.open)
         let stream = try #require(opener.streams.first)
         #expect(stream.written.isEmpty)
         opener.lineHandlers[0]("r")
         await settle()
-        #expect(stream.written == "m 9000.0 5.00 1.00\nc 9000.0 0 1\ns 9000.0 0.00 5.00\nm 9000.0 2.00 2.00\n")
+        #expect(stream.written == "m 9000.0 5.00 1.00\nc 9000.0 0 1\ns 9000.0 0.00 5.00 1\nm 9000.0 2.00 2.00\n")
         _ = pointer.send([.move(dx: 1, dy: 1)], at: 9.5, via: opener.open)
         #expect(stream.written.hasSuffix("m 9500.0 1.00 1.00\n"), "once ready, ops go as they come")
     }
@@ -1289,7 +1775,12 @@ struct PointerJavaScriptTests {
             CGPointMake: function (x, y) { return {x: x, y: y} },
             CGEventCreateMouseEvent: function (s, t, p, b) { return {t: t, p: p, b: b, f: {}} },
             CGEventCreateScrollWheelEvent2: function (s, u, n, y, x) { return {t: 22, x: x, y: y, f: {}} },
+            CGEventCreate: function () { return {t: 0, f: {}} },
+            CGEventSetType: function (e, t) { e.t = t },
             CGEventSetIntegerValueField: function (e, f, v) { e.f[f] = v },
+            CGEventSetDoubleValueField: function (e, f, v) { e.f[f] = v },
+            NSURL: {fileURLWithPath: function (p) { return p }},
+            NSWorkspace: {sharedWorkspace: {openURL: function (u) { log.push({t: 'open', u: u, f: {}}) }}},
             CGEventPost: function (tap, e) { e.at = clock; log.push(e); if (e.p) mouse = e.p },
             CFRelease: function () {}
         }
@@ -1301,6 +1792,7 @@ struct PointerJavaScriptTests {
         context.exceptionHandler = { _, error in Issue.record("\(error?.toString() ?? "unknown error")") }
         context.evaluateScript(Self.standIns)
         for statement in PointerScript.setupStatements { context.evaluateScript(statement) }
+        context.evaluateScript("TP.now = function () { return clock }")
         if replaying {
             context.evaluateScript(PointerStreamScript.replayProgram)
             context.evaluateScript("""
@@ -1351,6 +1843,121 @@ struct PointerJavaScriptTests {
         context.evaluateScript("RP.line('k 0'); RP.transits.push([0, 0]); clock = 500; RP.line('c 0 0 1'); RP.line('c 150 0 2'); play(300)")
         #expect(types(context) == [1, 2, 1, 2])
         #expect(context.evaluateScript("log[1].at - log[0].at >= 16 && log[3].at - log[2].at >= 16").toBool())
+    }
+
+    /// The fields of every scroll event posted, as [dy, phase, momentum].
+    private func scrolls(_ context: JSContext) -> [[Int]]? {
+        context.evaluateScript("log.filter(function (e) { return e.t == 22 }).map(function (e) { return [e.y, e.f[99] || 0, e.f[123] || 0] })")
+            .toArray() as? [[Int]]
+    }
+
+    @Test func aScrollEventCarriesItsPhase() throws {
+        let context = try makeContext()
+        context.evaluateScript("TP.s(0,5,1,0);TP.s(0,5,2,0);TP.s(0,0,4,0);TP.s(0,3,0,1);TP.s(0,0,0,3)")
+        #expect(scrolls(context) == [[5, 1, 0], [5, 2, 0], [0, 4, 0], [3, 0, 1], [0, 0, 3]])
+        #expect(context.evaluateScript("log.every(function (e) { return e.f[88] == 1 })").toBool())
+    }
+
+    /// With no time between them they'd reach apps merged and out of order.
+    @Test func scrollEventsAreKeptApart() throws {
+        let context = try makeContext()
+        context.evaluateScript("TP.s(0,5,2,0);TP.s(0,0,4,0);TP.s(0,3,0,1)")
+        #expect(context.evaluateScript("log[1].at - log[0].at").toInt32() == 4)
+        #expect(context.evaluateScript("log[2].at - log[1].at").toInt32() == 4)
+        context.evaluateScript("clock += 50; var before = clock; TP.s(0,5,2,0)")
+        #expect(context.evaluateScript("log[3].at - before").toInt32() == 0, "no wait when they're apart already")
+    }
+
+    @Test func aPinchIsABlankEventGivenTheGesturesFields() throws {
+        let context = try makeContext()
+        context.evaluateScript("TP.g(8,0,1);TP.g(8,0.05,2);TP.g(5,3,2);TP.g(8,0,4)")
+        #expect(types(context) == [29, 29, 29, 29])
+        #expect(context.evaluateScript("log.map(function (e) { return e.f[110] + ':' + e.f[113] + ':' + e.f[132] }).join(' ')").toString() == "8:0:1 8:0.05:2 5:3:2 8:0:4")
+    }
+
+    @Test func missionControlIsOpenedAsAnApp() throws {
+        let context = try makeContext()
+        #expect(context.evaluateScript("TP.mc()").toInt32() == 1)
+        #expect(context.evaluateScript("log[0].u").toString() == "/System/Applications/Mission Control.app")
+    }
+
+    @Test func aReplayedScrollBeginsGoesOnAndEnds() throws {
+        let context = try makeContext(replaying: true)
+        context.evaluateScript("RP.line('s 0 0 12 1'); RP.line('s 8 0 12 2'); RP.line('s 16 0 12 2'); RP.line('s 24 0 0 4'); play(300)")
+        let events = try #require(scrolls(context))
+        #expect(events.first?[1] == 1)
+        #expect(events.last == [0, 4, 0])
+        #expect(events.dropFirst().dropLast().allSatisfy { $0[1] == 2 })
+        #expect(events.reduce(0) { $0 + $1[0] } == 36)
+        #expect(context.evaluateScript("RP.open()").toBool() == false)
+    }
+
+    @Test func aReplayedCoastFollowsTheScrollItCameFrom() throws {
+        let context = try makeContext(replaying: true)
+        context.evaluateScript("RP.line('s 0 0 12 1'); RP.line('s 8 0 0 4'); RP.line('s 16 0 10 5'); RP.line('s 24 0 8 6'); RP.line('s 32 0 0 7'); play(300)")
+        let events = try #require(scrolls(context))
+        let ended = try #require(events.firstIndex(of: [0, 4, 0]))
+        #expect(events[..<ended].allSatisfy { $0[2] == 0 && $0[1] != 0 })
+        #expect(events[ended + 1][2] == 1, "the coast begins after the scroll has ended")
+        #expect(events.last == [0, 0, 3])
+        #expect(events[(ended + 1)...].reduce(0) { $0 + $1[0] } == 18)
+    }
+
+    /// The beginning was among touches dropped before the Mac was ready.
+    @Test func aReplayedStepWithNoBeginningBeginsOne() throws {
+        let context = try makeContext(replaying: true)
+        context.evaluateScript("RP.line('s 0 0 12 2'); RP.line('s 8 0 12 2'); RP.line('z 16 0.05 2'); play(300)")
+        let events = try #require(scrolls(context))
+        #expect(events.first?[1] == 1)
+        #expect(context.evaluateScript("log.filter(function (e) { return e.t == 29 }).map(function (e) { return e.f[132] }).join(',')").toString() == "1,2")
+    }
+
+    @Test func aReplayedPinchBeginsStepsAndEnds() throws {
+        let context = try makeContext(replaying: true)
+        context.evaluateScript("RP.line('z 0 0.1 1'); RP.line('z 8 0.02 2'); RP.line('z 16 0 4'); RP.line('o 24 2 1'); RP.line('o 32 0 4'); play(300)")
+        #expect(context.evaluateScript("log.map(function (e) { return e.f[110] + ':' + e.f[113] + ':' + e.f[132] }).join(' ')").toString() == "8:0:1 8:0.1:2 8:0.02:2 8:0:4 5:0:1 5:2:2 5:0:4")
+    }
+
+    /// The phone went quiet, or away, with a scroll and a pinch under way.
+    @Test func losingThePhoneMidGestureEndsIt() throws {
+        let context = try makeContext(replaying: true)
+        context.evaluateScript("RP.line('s 0 0 12 1'); RP.line('z 8 0.1 1'); play(200)")
+        #expect(context.evaluateScript("RP.open()").toBool())
+        context.evaluateScript("log = []; play(1600)")
+        #expect(scrolls(context) == [[0, 4, 0], [0, 0, 3]])
+        #expect(context.evaluateScript("log.filter(function (e) { return e.t == 29 }).map(function (e) { return e.f[132] }).join(',')").toString() == "4")
+        #expect(context.evaluateScript("RP.open()").toBool() == false)
+
+        let other = try makeContext(replaying: true)
+        other.evaluateScript("RP.line('s 0 0 12 5'); play(200); log = []; RP.letGo()")
+        #expect(scrolls(other) == [[0, 0, 3]])
+    }
+
+    /// No coast follows, and scroll views would glide on by themselves.
+    @Test func aReplayedScrollWithNoCoastSaysSo() throws {
+        let context = try makeContext(replaying: true)
+        context.evaluateScript("RP.line('s 0 0 12 1'); RP.line('s 8 0 0 4'); RP.line('s 8 0 0 7'); play(300)")
+        let events = try #require(scrolls(context))
+        #expect(events.suffix(2) == [[0, 4, 0], [0, 0, 3]])
+    }
+
+    @Test func aReplayedCoastCaughtBeforeItsFirstStepStillEnds() throws {
+        let context = try makeContext(replaying: true)
+        context.evaluateScript("RP.line('s 0 0 12 1'); RP.line('s 8 0 0 4'); play(300); log = []; RP.line('s 400 0 0.2 5'); RP.line('s 408 0 0 7'); play(300)")
+        #expect(scrolls(context) == [[0, 0, 3]])
+    }
+
+    @Test func aKeepAliveHoldsAGestureOpen() throws {
+        let context = try makeContext(replaying: true)
+        context.evaluateScript("RP.line('s 0 0 12 1'); play(200); log = []; for (var i = 0; i < 10; i++) { RP.line('k ' + clock); play(300) }")
+        #expect(scrolls(context) == [])
+        #expect(context.evaluateScript("RP.open()").toBool())
+    }
+
+    @Test func aReplayedMissionControlRunsInItsTurn() throws {
+        let context = try makeContext(replaying: true)
+        context.evaluateScript("RP.line('x 0'); play(200)")
+        #expect(context.evaluateScript("log.length == 1 && log[0].t == 'open'").toBool())
     }
 
     @Test func losingThePhoneMidClickLetsGo() throws {

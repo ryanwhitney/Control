@@ -43,6 +43,18 @@ extension LiveIntegrationTests {
         #expect(abs(moved - (start + step)) < 1, "pointer went from \(start) to \(moved), expected \(start + step)")
     }
 
+    /// Whether the Mac's own trackpad drags with three fingers, read the way
+    /// the page reads it. Either answer is fine; no answer isn't.
+    @Test(arguments: LiveEnvironment.Transport.allCases)
+    func trackpadReadsTheMacsThreeFingerDragSetting(_ transport: LiveEnvironment.Transport) async throws {
+        let env = try await LivePool.shared.env(transport)
+        let raw: String = try await withCheckedThrowingContinuation { continuation in
+            env.client.executeJavaScript(PointerScript.settingsCommand, description: "live-test") { continuation.resume(with: $0) }
+        }
+        let answer = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        #expect([PointerScript.threeFingerDragOutput, "drag0"].contains(answer), "got \(answer)")
+    }
+
     /// The pointer channel takes several commands before the first reply; each
     /// reply must still reach its own caller, on both transports.
     @Test(arguments: LiveEnvironment.Transport.allCases)
@@ -199,10 +211,18 @@ extension LiveIntegrationTests {
             send([.move(dx: step, dy: 0)])
             try await Task.sleep(nanoseconds: 16_000_000)
         }
-        try await Task.sleep(nanoseconds: 700_000_000)
-        let moved = try await pointerX()
+        // A command each round trip on Compatibility, and a busy Mac can take
+        // a second over one.
+        var moved = start
+        for _ in 0..<20 where abs(moved - (start + 5 * step)) >= 1 {
+            try await Task.sleep(nanoseconds: 350_000_000)
+            moved = try await pointerX()
+        }
         send([.move(dx: -5 * step, dy: 0)])
-        try await Task.sleep(nanoseconds: 500_000_000)
+        for _ in 0..<20 {
+            try await Task.sleep(nanoseconds: 350_000_000)
+            if abs(try await pointerX() - start) < 1 { break }
+        }
 
         #expect(usedCommands == (transport == .compatibility), "Fast streams, Compatibility sends commands")
         #expect(abs(moved - (start + 5 * step)) < 1, "pointer went from \(start) to \(moved), expected \(start + 5 * step)")

@@ -18,26 +18,38 @@ struct TrackpadTouchAdmission<Touch: Hashable> {
 
     /// Two fingers of one gesture land within this of each other.
     static var together: TimeInterval { 0.2 }
-    /// The gestures are for one finger and two. A third is left out for as
-    /// long as it's down, rather than shifting the middle of the other two
-    /// as it comes and goes or slowing a scroll by resting.
-    static var mostFingers: Int { 2 }
+    /// Most gestures are for one finger and two. A third or fourth counts
+    /// only if it lands with the first, as the fingers of one hand do; one
+    /// that arrives later is left out for as long as it's down, rather than
+    /// shifting the middle of the others as it comes and goes or slowing a
+    /// scroll by resting.
+    static var pair: Int { 2 }
 
     private(set) var active: Set<Touch> = []
-    /// On or beside the surface, beyond the two acted on.
+    /// On or beside the surface, beyond those acted on.
     private(set) var extra: Set<Touch> = []
+    private var firstLanding: TimeInterval = 0
     /// Off the surface, not acted on, and when each landed.
     private var waiting: [Touch: TimeInterval] = [:]
     private var lastSurfaceLanding: TimeInterval?
 
     /// `adoptsWaiting` is false when something else has already taken the
-    /// fingers that were waiting, such as the pager mid-swipe.
-    mutating func began(_ touches: [(touch: Touch, place: Place)], at time: TimeInterval, adoptsWaiting: Bool = true) {
+    /// fingers that were waiting, such as the pager mid-swipe. `most` is how
+    /// many fingers the gesture under way could still use: two once it has
+    /// settled into one of the two-finger gestures.
+    mutating func began(
+        _ touches: [(touch: Touch, place: Place)],
+        at time: TimeInterval,
+        adoptsWaiting: Bool = true,
+        most: Int = 4
+    ) {
         let landedOnSurface = touches.contains { $0.place == .surface }
+        if active.isEmpty { firstLanding = time }
         if landedOnSurface {
             if adoptsWaiting {
-                for (touch, since) in waiting where time - since <= Self.together && active.count < Self.mostFingers - 1 {
+                for (touch, since) in waiting where time - since <= Self.together && active.count < Self.pair - 1 {
                     active.insert(touch)
+                    firstLanding = min(firstLanding, since)
                 }
             }
             // A finger that didn't join the first one down doesn't join a later one.
@@ -50,10 +62,12 @@ struct TrackpadTouchAdmission<Touch: Hashable> {
             case .surface: joins = true
             case .beside: joins = landedOnSurface || !active.isEmpty
             case .away:
-                joins = active.count < Self.mostFingers && (landedOnSurface
+                joins = active.count < Self.pair && (landedOnSurface
                     || (!active.isEmpty && lastSurfaceLanding.map { time - $0 <= Self.together } == true))
             }
-            if joins, active.count < Self.mostFingers {
+            let hasRoom = active.count < Self.pair
+                || (active.count < most && time - firstLanding <= Self.together)
+            if joins, hasRoom {
                 active.insert(touch)
             } else if joins {
                 extra.insert(touch)

@@ -14,6 +14,8 @@ struct TrackpadControl: View {
     @State private var pointer = RemotePointer()
     @State private var stream = StreamingPointer()
     @State private var isTouching = false
+    /// As the Mac's own trackpad is set, asked each time the page shows.
+    @State private var threeFingerDrags = false
     @ObservedObject private var preferences = UserPreferences.shared
 
     private static let cornerRadius: CGFloat = 30
@@ -22,15 +24,15 @@ struct TrackpadControl: View {
         sized
             // Up before the first touch, so it isn't spent starting the
             // Mac's process; gone when the page is, so nothing runs there.
-            .onAppear { if isVisible { stream.prepare(via: openStream) } }
+            .onAppear { if isVisible { becameVisible() } }
             .onChange(of: isVisible) { _, visible in
-                if visible { stream.prepare(via: openStream) } else { stream.close() }
+                if visible { becameVisible() } else { stream.close() }
             }
             // A new connection has new interpreters, and the stream may work
             // where the last one's didn't.
             .onChange(of: controller.connectionGeneration) {
                 pointer.connectionChanged()
-                if isVisible { stream.prepare(via: openStream) }
+                if isVisible { becameVisible() }
             }
             .onDisappear { stream.close() }
     }
@@ -81,6 +83,7 @@ struct TrackpadControl: View {
                     glowTint: UIColor(preferences.tintColorValue),
                     sideBand: sideBand,
                     cornerRadius: Self.cornerRadius,
+                    threeFingerDrags: threeFingerDrags,
                     onOps: send,
                     onTouchingChanged: { isTouching = $0 }
                 )
@@ -96,6 +99,14 @@ struct TrackpadControl: View {
             .accessibilityAction(named: "Click") { send([.click(.left, count: 1)], at: CACurrentMediaTime()) }
             .accessibilityAction(named: "Double Click") { send([.click(.left, count: 2)], at: CACurrentMediaTime()) }
             .accessibilityAction(named: "Right Click") { send([.click(.right, count: 1)], at: CACurrentMediaTime()) }
+    }
+
+    private func becameVisible() {
+        stream.prepare(via: openStream)
+        controller.submitPointerScript(PointerScript.settingsCommand) { result in
+            guard case .success(let output) = result else { return }
+            threeFingerDrags = output.trimmingCharacters(in: .whitespacesAndNewlines) == PointerScript.threeFingerDragOutput
+        }
     }
 
     /// Streamed where the transport can hold the Mac's replay process open
@@ -148,6 +159,7 @@ private struct TrackpadSurface: UIViewRepresentable {
     let glowTint: UIColor
     let sideBand: CGFloat
     let cornerRadius: CGFloat
+    let threeFingerDrags: Bool
     let onOps: ([PointerOp], CFTimeInterval) -> Void
     let onTouchingChanged: (Bool) -> Void
 
@@ -156,6 +168,7 @@ private struct TrackpadSurface: UIViewRepresentable {
         view.glowTint = glowTint
         view.sideBand = sideBand
         view.surfaceCornerRadius = cornerRadius
+        view.threeFingerDrags = threeFingerDrags
         view.onOps = onOps
         view.onTouchingChanged = onTouchingChanged
         view.observesTouchesElsewhere = isEnabled
@@ -165,6 +178,7 @@ private struct TrackpadSurface: UIViewRepresentable {
     func updateUIView(_ view: TrackpadTouchView, context: Context) {
         if view.glowTint != glowTint { view.glowTint = glowTint }
         if view.sideBand != sideBand { view.sideBand = sideBand }
+        if view.threeFingerDrags != threeFingerDrags { view.threeFingerDrags = threeFingerDrags }
         view.onOps = onOps
         view.onTouchingChanged = onTouchingChanged
         // Deferred: cancelling reports back into SwiftUI state, which can't
@@ -274,6 +288,10 @@ final class TrackpadTouchView: UIView, UIGestureRecognizerDelegate {
         didSet { elsewhere.isEnabled = observesTouchesElsewhere }
     }
 
+    var threeFingerDrags = false {
+        didSet { gestures.threeFingerDrags = threeFingerDrags }
+    }
+
     private var gestures = TrackpadGestures()
     private var admission = TrackpadTouchAdmission<UITouch>()
     private var activeTouches: Set<UITouch> { admission.active }
@@ -282,6 +300,7 @@ final class TrackpadTouchView: UIView, UIGestureRecognizerDelegate {
     private lazy var elsewhere = ElsewhereTouchRecognizer(owner: self)
     private var pagers: [UIScrollView] = []
     private var lastMoveFed: TimeInterval = 0
+    private var trace: TouchTrace?
     /// The surface's own shape: the view is wider, and the glows aren't.
     private let glowClip: CALayer = {
         let layer = CALayer()
@@ -400,8 +419,14 @@ final class TrackpadTouchView: UIView, UIGestureRecognizerDelegate {
 
     fileprivate func began(_ touches: [(touch: UITouch, place: TrackpadTouchAdmission<UITouch>.Place)], with event: UIEvent?) {
         let wasIdle = activeTouches.isEmpty
-        admission.began(touches, at: event?.timestamp ?? CACurrentMediaTime(), adoptsWaiting: !pagerIsSwiping)
+        admission.began(
+            touches,
+            at: event?.timestamp ?? CACurrentMediaTime(),
+            adoptsWaiting: !pagerIsSwiping,
+            most: gestures.isCommitted ? TrackpadTouchAdmission<UITouch>.pair : 4
+        )
         guard !activeTouches.isEmpty else { return }
+        note(event, landed: touches.count)
         elsewhere.claimIfTracking(activeTouches)
         if wasIdle {
             stopCoasting()
@@ -419,6 +444,7 @@ final class TrackpadTouchView: UIView, UIGestureRecognizerDelegate {
             guard time != lastMoveFed else { return }
             lastMoveFed = time
         }
+        note(event)
         feed(event)
     }
 
@@ -426,13 +452,54 @@ final class TrackpadTouchView: UIView, UIGestureRecognizerDelegate {
         let wereActive = !activeTouches.isDisjoint(with: touches)
         admission.ended(touches)
         if wereActive { feed(event) }
+        finishTrace()
     }
 
     fileprivate func cancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+        trace?.cancels += 1
+        defer { finishTrace() }
         guard admission.cancelled(touches) else { return }
         guard !activeTouches.isEmpty else { return cancelGesture() }
         gestures.ruleOutTap()
         feed(event)
+    }
+
+    /// For the debug log: whether the phone hands over the touches of three
+    /// or more fingers as they happen, and what was made of them.
+    private struct TouchTrace {
+        let start: CFTimeInterval
+        var landings: [Int] = []
+        var most = 0
+        var mostCounted = 0
+        var updates = 0
+        var lastUpdate: CFTimeInterval
+        var longestGap: TimeInterval = 0
+        var worstLag: TimeInterval = 0
+        var pressedAfter: TimeInterval?
+        var cancels = 0
+        var did: Set<String> = []
+    }
+
+    private func note(_ event: UIEvent?, landed: Int = 0) {
+        let now = CACurrentMediaTime()
+        var trace = trace ?? TouchTrace(start: now, lastUpdate: now)
+        if landed > 0 { trace.landings += Array(repeating: Int(((now - trace.start) * 1000).rounded()), count: landed) }
+        trace.most = max(trace.most, admission.active.count + admission.extra.count)
+        trace.mostCounted = max(trace.mostCounted, admission.active.count)
+        trace.updates += 1
+        trace.longestGap = max(trace.longestGap, now - trace.lastUpdate)
+        trace.lastUpdate = now
+        if let time = event?.timestamp { trace.worstLag = max(trace.worstLag, now - time) }
+        self.trace = trace
+    }
+
+    private func finishTrace() {
+        guard let trace, admission.active.isEmpty, admission.extra.isEmpty else { return }
+        self.trace = nil
+        guard trace.most >= 3 else { return }
+        func ms(_ interval: TimeInterval) -> Int { Int((interval * 1000).rounded()) }
+        let press = trace.pressedAfter.map { "pressed after \(ms($0)) ms" } ?? "no press"
+        appControllerLog("🖱️ Trackpad: \(trace.most) fingers, \(trace.mostCounted) counted, landed at \(trace.landings) ms, \(press), did \(trace.did.sorted()), \(trace.updates) updates over \(ms(trace.lastUpdate - trace.start)) ms, longest gap \(ms(trace.longestGap)) ms, worst delivery lag \(ms(trace.worstLag)) ms, \(trace.cancels) cancelled, threeFingerDrags \(threeFingerDrags)")
     }
 
     /// Ends whatever is in progress without a click, letting go of a drag.
@@ -448,7 +515,10 @@ final class TrackpadTouchView: UIView, UIGestureRecognizerDelegate {
     private func feed(_ event: UIEvent?) {
         let wasTouching = gestures.isTouching
         let time = event?.timestamp ?? CACurrentMediaTime()
-        let points = activeTouches.map { $0.location(in: self) }
+        // In one order for as long as the same fingers are down.
+        let points = activeTouches
+            .sorted { ObjectIdentifier($0) < ObjectIdentifier($1) }
+            .map { $0.location(in: self) }
         emit(gestures.update(touches: points, at: time), at: time)
         if let followUp = gestures.takeTapFollowUp() {
             func ms(_ interval: TimeInterval) -> Int { Int((interval * 1000).rounded()) }
@@ -559,9 +629,23 @@ final class TrackpadTouchView: UIView, UIGestureRecognizerDelegate {
 
     private func emit(_ ops: [PointerOp], at time: CFTimeInterval) {
         guard !ops.isEmpty else { return }
+        if var trace {
+            if ops.contains(.press), trace.pressedAfter == nil { trace.pressedAfter = CACurrentMediaTime() - trace.start }
+            for op in ops {
+                switch op {
+                case .move: trace.did.insert(gestures.isDragging ? "drag" : "move")
+                case .scroll: trace.did.insert("scroll")
+                case .magnify: trace.did.insert("zoom")
+                case .rotate: trace.did.insert("rotate")
+                case .missionControl: trace.did.insert("mission control")
+                case .click, .press, .release: break
+                }
+            }
+            self.trace = trace
+        }
         if ops.contains(.press) {
             dragFeedback.impactOccurred()
-        } else if ops.contains(where: \.isClick) {
+        } else if ops.contains(where: \.isClick) || ops.contains(.missionControl) {
             clickFeedback.impactOccurred()
         }
         onOps(ops, time)
@@ -826,6 +910,11 @@ final class RemotePointer {
     private var loneResyncs = 0
     private static let maxLoneResyncs = 3
     private var scrollRemainder: (dx: Double, dy: Double) = (0, 0)
+    /// The gestures the script has been told are under way, in send order.
+    private var open = OpenGestures()
+    /// A command in the middle of these was lost, so the Mac may think one
+    /// is still going; the next command ends them.
+    private var endings: Set<OpenGestures.Kind> = []
     private var lastSendTime: CFTimeInterval = -.infinity
     private var run: Run?
     private var keepsState = true
@@ -856,15 +945,19 @@ final class RemotePointer {
     }
 
     /// The transport reconnected: its interpreter is new, and a button state
-    /// the old one never heard can go now.
+    /// the old one never heard can go now. So can the end of a gesture the
+    /// old connection dropped under.
     func connectionChanged() {
         needsSetup = true
         loneResyncs = 0
+        lost(Set(OpenGestures.Kind.allCases.filter(open.contains)))
         pump()
     }
 
+    private var needsResync: Bool { resyncButton || !endings.isEmpty }
+
     private var hasSomethingToSend: Bool {
-        !pending.isEmpty || (resyncButton && loneResyncs < Self.maxLoneResyncs)
+        !pending.isEmpty || (needsResync && loneResyncs < Self.maxLoneResyncs)
     }
 
     /// Sends what's pending if the frame and the pipeline allow, and keeps the
@@ -881,8 +974,8 @@ final class RemotePointer {
 
         var batch = Array(pending.prefix(Self.maxOpsPerSend))
         pending.removeFirst(batch.count)
+        if needsResync, batch.isEmpty { loneResyncs += 1 }
         if resyncButton {
-            if batch.isEmpty { loneResyncs += 1 }
             // A button change of the batch's own already says it. Restating
             // a lost press ahead of its release would click.
             if !batch.contains(where: \.isButtonChange) {
@@ -890,7 +983,13 @@ final class RemotePointer {
             }
             resyncButton = false
         }
-        guard let line = PointerScript.line(for: batch, held: &held, scrollRemainder: &scrollRemainder) else {
+        // Ended first, whatever follows: steps after it begin afresh.
+        let closers = OpenGestures.Kind.allCases.filter(endings.contains)
+        for kind in closers { open.open(kind) }
+        batch.insert(contentsOf: closers.map(PointerOp.ending), at: 0)
+        endings = []
+        let involved = Set(OpenGestures.Kind.allCases.filter(open.contains)).union(batch.compactMap(\.gestureKind))
+        guard let line = PointerScript.line(for: batch, held: &held, scrollRemainder: &scrollRemainder, open: &open) else {
             pump()
             return
         }
@@ -905,12 +1004,17 @@ final class RemotePointer {
         inFlight += 1
         stats.noteSend(inFlight: inFlight)
         run(command) { [weak self] result in
-            self?.complete(result, batch: batch, sentAt: sentAt)
+            self?.complete(result, batch: batch, involved: involved, sentAt: sentAt)
         }
         setTicking(hasSomethingToSend)
     }
 
-    private func complete(_ result: Result<String, Error>, batch: [PointerOp], sentAt: CFTimeInterval) {
+    private func complete(
+        _ result: Result<String, Error>,
+        batch: [PointerOp],
+        involved: Set<OpenGestures.Kind>,
+        sentAt: CFTimeInterval
+    ) {
         inFlight -= 1
         switch result {
         case .success(let output):
@@ -921,6 +1025,7 @@ final class RemotePointer {
                 // carries the setup, and the button if this one changed it.
                 needsSetup = true
                 if batch.contains(where: \.isButtonChange) { resyncButton = true }
+                lost(involved)
             } else {
                 loneResyncs = 0
             }
@@ -931,18 +1036,26 @@ final class RemotePointer {
             // lost release would leave the Mac's button held.
             needsSetup = true
             if batch.contains(where: \.isButtonChange) { resyncButton = true }
+            lost(involved.union(pending.compactMap(\.gestureKind)))
             pending.removeAll { !$0.isButtonChange }
         }
         pump()
     }
 
+    /// Whether the Mac heard these gestures begin or end can't be known, so
+    /// each is ended again. An ending for one that isn't going does nothing;
+    /// one left going would hold an app mid-zoom or mid-bounce.
+    private func lost(_ kinds: Set<OpenGestures.Kind>) {
+        endings.formUnion(kinds)
+        // A scroll view glides on from a scroll's end unless a coast's end follows.
+        if kinds.contains(.scroll) { endings.insert(.coast) }
+        for kind in kinds { open.close(kind) }
+    }
+
     private func enqueue(_ op: PointerOp) {
-        switch (pending.last, op) {
-        case (.move(let ax, let ay)?, .move(let bx, let by)):
-            pending[pending.count - 1] = .move(dx: ax + bx, dy: ay + by)
-        case (.scroll(let ax, let ay)?, .scroll(let bx, let by)):
-            pending[pending.count - 1] = .scroll(dx: ax + bx, dy: ay + by)
-        default:
+        if let last = pending.last, let merged = last.merged(with: op) {
+            pending[pending.count - 1] = merged
+        } else {
             pending.append(op)
         }
     }
@@ -1070,6 +1183,9 @@ final class StreamingPointer {
     private var transportStreams = false
     /// The button as the gestures last left it, whichever way that was sent.
     private var held = false
+    /// The gestures under way, likewise. The Mac ends them itself after
+    /// 1.5 s of silence, so while one is, it has to keep hearing from here.
+    private var underWay = OpenGestures()
     /// A new process starts with the button up, so a drag still on is said
     /// first.
     private var heldNeedsRestating = false
@@ -1104,7 +1220,10 @@ final class StreamingPointer {
 
     /// False when there's no stream to send on, so the caller sends another way.
     func send(_ ops: [PointerOp], at time: CFTimeInterval, via open: Open) -> Bool {
-        for op in ops where op.isButtonChange { held = op == .press }
+        for op in ops {
+            if op.isButtonChange { held = op == .press }
+            underWay.note(op)
+        }
         guard !gaveUp else { return false }
         if stream == nil {
             // Nothing opens for a page that's gone. Where its stream carried
@@ -1131,12 +1250,9 @@ final class StreamingPointer {
     static func coalesced(_ ops: [PointerOp]) -> [PointerOp] {
         var result: [PointerOp] = []
         for op in ops {
-            switch (result.last, op) {
-            case let (.move(ax, ay)?, .move(bx, by)):
-                result[result.count - 1] = .move(dx: ax + bx, dy: ay + by)
-            case let (.scroll(ax, ay)?, .scroll(bx, by)):
-                result[result.count - 1] = .scroll(dx: ax + bx, dy: ay + by)
-            default:
+            if let last = result.last, let merged = last.merged(with: op) {
+                result[result.count - 1] = merged
+            } else {
                 result.append(op)
             }
         }
@@ -1259,8 +1375,9 @@ final class StreamingPointer {
         }
     }
 
-    /// Runs while a stream is open: keep-alives while the button is held,
-    /// and an echo a second while in use, for the debug log's numbers.
+    /// Runs while a stream is open: keep-alives while the button is held or
+    /// a gesture is under way, and an echo a second while in use, for the
+    /// debug log's numbers.
     private func updateKeepAlive() {
         guard stream != nil else {
             keepAlive?.invalidate()
@@ -1276,7 +1393,7 @@ final class StreamingPointer {
     private func keepAliveTick() {
         guard let stream, isReady else { return }
         let time = now()
-        if held { stream.write(PointerStreamScript.keepAlive(at: time)) }
+        if held || !underWay.isEmpty { stream.write(PointerStreamScript.keepAlive(at: time)) }
         if let id = stats.echoDue(at: time) { stream.write(PointerStreamScript.echo(id)) }
     }
 }

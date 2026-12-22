@@ -17,12 +17,16 @@ import Foundation
 /// The phone sends one line per event, its time first, in milliseconds on
 /// the phone's own clock:
 ///
-///     m <t> <dx> <dy>   move          s <t> <dx> <dy>   scroll
-///     c <t> <b> <n>     click         d <t> / u <t>     button down / up
-///     k <t>             keep-alive    e <id>            echo request
+///     m <t> <dx> <dy>       move        s <t> <dx> <dy> <p>   scroll
+///     c <t> <b> <n>         click       d <t> / u <t>         button down / up
+///     z <t> <amount> <p>    pinch       o <t> <degrees> <p>   rotate
+///     x <t>                 Mission Control
+///     k <t>                 keep-alive  e <id>                echo request
 ///
-/// and hears back `r` once ready, `e <id> <buffer ms> <late count>` for each
-/// echo, and `! <message>` for errors.
+/// `<p>` is where a gesture is in its life: 1 began, 2 changed, 4 ended, and
+/// for a scroll that's coasting 5, 6, 7. It hears back `r` once ready,
+/// `e <id> <buffer ms> <late count>` for each echo, and `! <message>` for
+/// errors.
 enum PointerStreamScript {
     /// Constraints, each measured:
     ///  * `ObjC.registerSubclass` hangs whenever the class has a method, so
@@ -46,10 +50,16 @@ enum PointerStreamScript {
     ///    movement after them waits for them. A click's two halves are
     ///    separate entries, `TP.gap` apart, so the loop never sleeps for one.
     ///  * A held button is let go after 1.5 s without input, and when stdin
-    ///    ends, so a lost phone can't leave the Mac mid-drag.
+    ///    ends, so a lost phone can't leave the Mac mid-drag. A scroll, pinch
+    ///    or rotation still open then is ended the same way.
+    ///  * A scroll's beginning and ending are entries in the queue, so they
+    ///    keep their place among the movement; the beginning is posted with
+    ///    the first whole pixel after it. A step that arrives with nothing
+    ///    open begins one, so a lost beginning costs nothing.
     static let replayProgram = #"""
     var RP = {queue: [], segments: [], held: false, lastInput: 0, transits: [], delay: 30,
               moveEnd: -1e9, scrollEnd: -1e9, moveP: -1e9, scrollP: -1e9, sx: 0, sy: 0, clicking: null,
+              sm: 0, sb: false, gk: 0, qt: -1e9,
               buffer: '', late: 0, out: $.NSFileHandle.fileHandleWithStandardOutput}
     RP.now = function () { return $.NSProcessInfo.processInfo.systemUptime * 1000 }
     RP.say = function (s) { RP.out.writeData($(s + '\n').dataUsingEncoding($.NSUTF8StringEncoding)) }
@@ -64,21 +74,21 @@ enum PointerStreamScript {
         RP.delay += (target - RP.delay) * (target > RP.delay ? 0.3 : 0.02)
         return t + lo + RP.delay
     }
-    RP.segment = function (kind, p, dx, dy) {
+    RP.segment = function (kind, p, dx, dy, coast) {
         var n = RP.now(), m = kind == 'm', end = m ? RP.moveEnd : RP.scrollEnd
         var gap = p - (m ? RP.moveP : RP.scrollP), s
         if (gap > 0 && gap < 50) { s = Math.max(n, end) } else { gap = 8; s = Math.max(n, p - 8, end) }
         var e = Math.max(p, s + gap / 1.5)
         if (p <= n) RP.late++
-        RP.segments.push({k: kind, s: s, e: e, dx: dx, dy: dy, f: 0})
+        RP.segments.push({k: kind, s: s, e: e, dx: dx, dy: dy, f: 0, c: coast ? 2 : 1})
         if (m) { RP.moveEnd = e; RP.moveP = p } else { RP.scrollEnd = e; RP.scrollP = p }
     }
     RP.advance = function (n) {
-        var mx = 0, my = 0, qx = 0, qy = 0
+        var mx = 0, my = 0, qx = 0, qy = 0, qc = 0
         RP.segments = RP.segments.filter(function (g) {
             var f = g.e <= g.s ? 1 : Math.min(Math.max((n - g.s) / (g.e - g.s), 0), 1), d = f - g.f
             if (d > 0) {
-                if (g.k == 'm') { mx += g.dx * d; my += g.dy * d } else { qx += g.dx * d; qy += g.dy * d }
+                if (g.k == 'm') { mx += g.dx * d; my += g.dy * d } else { qx += g.dx * d; qy += g.dy * d; qc = g.c }
                 g.f = f
             }
             return f < 1
@@ -88,24 +98,54 @@ enum PointerStreamScript {
             RP.sx += qx; RP.sy += qy
             var ix = Math.trunc(RP.sx), iy = Math.trunc(RP.sy)
             RP.sx -= ix; RP.sy -= iy
-            if (ix || iy) TP.s(ix, iy)
+            if (ix || iy) {
+                if (RP.sm != qc) { RP.endScroll(); RP.sm = qc; RP.sb = true }
+                var step = RP.sb ? 1 : 2
+                RP.sb = false
+                if (qc == 2) TP.s(ix, iy, 0, step); else TP.s(ix, iy, step, 0)
+            }
         }
+    }
+    // sm: 0 no scroll open, 1 fingers scrolling, 2 coasting. sb: its
+    // beginning hasn't been posted yet.
+    RP.endScroll = function () {
+        if (RP.sm == 2) TP.s(0, 0, 0, 3); else if (RP.sm && !RP.sb) TP.s(0, 0, 4, 0)
+        RP.sm = 0; RP.sb = false; RP.sx = 0; RP.sy = 0
+    }
+    // gk: the pinch (8) or rotation (5) that's open, or 0.
+    RP.gesture = function (k, v, p) {
+        if (p == 4) { if (RP.gk == k) { TP.g(k, 0, 4); RP.gk = 0 } return }
+        if (RP.gk != k) { if (RP.gk) TP.g(RP.gk, 0, 4); TP.g(k, 0, 1); RP.gk = k }
+        if (v) TP.g(k, v, 2)
     }
     RP.act = function (v) {
         if (v.k == 'c') { RP.clicking = v; TP.k(v.b, v.n, 1) }
         else if (v.k == 'C') { RP.clicking = null; TP.k(v.b, v.n, 0) }
         else if (v.k == 'd') { RP.held = true; TP.b(1) }
         else if (v.k == 'u') { RP.held = false; TP.b(0) }
+        else if (v.k == 'S') { RP.endScroll(); RP.sm = v.n; RP.sb = true }
+        else if (v.k == 'E') { if (v.n == 2 && !RP.sm) TP.s(0, 0, 0, 3); else if (RP.sm == v.n) RP.endScroll() }
+        else if (v.k == 'z') RP.gesture(8, v.v, v.n)
+        else if (v.k == 'o') RP.gesture(5, v.v, v.n)
+        else if (v.k == 'x') TP.mc()
     }
     RP.letGo = function () {
         if (RP.held) TP.b(0)
         if (RP.clicking) TP.k(RP.clicking.b, RP.clicking.n, 0)
+        // After the fingers' scroll, a coast's end too: scroll views would
+        // otherwise glide on from it by themselves.
+        var fingers = RP.sm == 1
+        RP.endScroll()
+        if (fingers) TP.s(0, 0, 0, 3)
+        if (RP.gk) { TP.g(RP.gk, 0, 4); RP.gk = 0 }
+        RP.held = false; RP.clicking = null
     }
+    RP.open = function () { return RP.held || RP.sm || RP.gk }
     RP.tick = function () {
         var n = RP.now()
         while (RP.queue.length && RP.queue[0].at <= n) { var v = RP.queue.shift(); RP.advance(v.at); RP.act(v) }
         RP.advance(n)
-        if (RP.held && n - RP.lastInput > 1500) { RP.held = false; TP.b(0) }
+        if (RP.open() && !RP.segments.length && n - RP.lastInput > 1500) RP.letGo()
     }
     RP.line = function (l) {
         var f = l.split(' '), k = f[0]
@@ -113,13 +153,23 @@ enum PointerStreamScript {
         if (k == 'e') { RP.say('e ' + f[1] + ' ' + Math.round(RP.delay) + ' ' + RP.late); return }
         if (k == 'k') return
         var p = RP.playout(parseFloat(f[1]))
-        if (k == 'm' || k == 's') { RP.segment(k, p, parseFloat(f[2]), parseFloat(f[3])); return }
+        if (k == 'm') { RP.segment(k, p, parseFloat(f[2]), parseFloat(f[3])); return }
         // Not in the past, or a late click's halves would both be due at once.
-        p = Math.max(p, RP.lastInput, RP.moveEnd, RP.scrollEnd)
+        // Nor before anything already queued: the queue is taken in order.
+        var q = Math.max(p, RP.lastInput, RP.moveEnd, RP.scrollEnd, RP.qt)
+        RP.qt = q
+        if (k == 's') {
+            var ph = parseInt(f[4] || '2'), coast = ph > 4, dx = parseFloat(f[2]), dy = parseFloat(f[3])
+            if (ph == 4 || ph == 7) { RP.queue.push({k: 'E', at: q, n: coast ? 2 : 1}); RP.scrollEnd = q; return }
+            if (ph == 1 || ph == 5) { RP.queue.push({k: 'S', at: q, n: coast ? 2 : 1}); RP.scrollEnd = q }
+            RP.segment(k, p, dx, dy, coast)
+            return
+        }
+        if (k == 'z' || k == 'o') { RP.queue.push({k: k, at: q, v: parseFloat(f[2]), n: parseInt(f[3] || '2')}); return }
         var b = parseInt(f[2] || '0'), c = parseInt(f[3] || '1')
-        RP.queue.push({k: k, at: p, b: b, n: c})
-        if (k == 'c') { p += TP.gap; RP.queue.push({k: 'C', at: p, b: b, n: c}) }
-        RP.moveEnd = RP.scrollEnd = p
+        RP.queue.push({k: k, at: q, b: b, n: c})
+        if (k == 'c') { q += TP.gap; RP.qt = q; RP.queue.push({k: 'C', at: q, b: b, n: c}) }
+        RP.moveEnd = RP.scrollEnd = q
     }
     RP.data = function (d) {
         RP.buffer += $.NSString.alloc.initWithDataEncoding(d, $.NSUTF8StringEncoding).js
@@ -137,7 +187,7 @@ enum PointerStreamScript {
         RP.say('r')
         while (true) {
             var n = RP.now(), busy = RP.segments.length || RP.queue.length
-            var wait = busy ? Math.max(0, Math.floor(next - n)) : RP.held ? 250 : 1000
+            var wait = busy ? Math.max(0, Math.floor(next - n)) : RP.open() ? 250 : 1000
             if ($.poll(fds.mutableBytes, 1, wait) > 0) {
                 var k = $.read(0, buf.mutableBytes, 65536)
                 if (k <= 0) { RP.letGo(); return }
@@ -176,10 +226,32 @@ enum PointerStreamScript {
         let t = milliseconds(time)
         switch op {
         case .move(let dx, let dy): return "m \(t) \(number(dx)) \(number(dy))\n"
-        case .scroll(let dx, let dy): return "s \(t) \(number(dx)) \(number(dy))\n"
+        case .scroll(let dx, let dy, let phase): return "s \(t) \(number(dx)) \(number(dy)) \(code(phase))\n"
+        case .magnify(let amount, let phase): return "z \(t) \(PointerScript.fine(amount)) \(code(phase))\n"
+        case .rotate(let degrees, let phase): return "o \(t) \(PointerScript.fine(degrees)) \(code(phase))\n"
+        case .missionControl: return "x \(t)\n"
         case .click(let button, let count): return "c \(t) \(button == .right ? 1 : 0) \(max(1, count))\n"
         case .press: return "d \(t)\n"
         case .release: return "u \(t)\n"
+        }
+    }
+
+    private static func code(_ phase: GesturePhase) -> Int {
+        switch phase {
+        case .began: return 1
+        case .changed: return 2
+        case .ended: return 4
+        }
+    }
+
+    private static func code(_ phase: ScrollPhase) -> Int {
+        switch phase {
+        case .began: return 1
+        case .changed: return 2
+        case .ended: return 4
+        case .coastBegan: return 5
+        case .coasting: return 6
+        case .coastEnded: return 7
         }
     }
 
