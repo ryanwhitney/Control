@@ -32,6 +32,7 @@ struct ControlView: View, SSHConnectedView {
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.verticalSizeClass) var verticalSizeClass
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     /// So switching apps by the title's adjustable action keeps focus on the new
     /// title instead of resetting to the first element on the page.
@@ -92,9 +93,8 @@ struct ControlView: View, SSHConnectedView {
     }
 
 
-    private var isPhoneLandscape: Bool {
-        verticalSizeClass == .compact
-    }
+    /// The coordinate space the layout's fold is measured in.
+    private static let space = "controlScreen"
     
     init(host: String, displayName: String, username: String, password: String) {
         self.host = host
@@ -158,26 +158,27 @@ struct ControlView: View, SSHConnectedView {
     /// The paged platform controls. Split out of `body` purely so the type
     /// checker sees smaller expressions — a 370-line body took 1.2s to check,
     /// which Previews pays on every rebuild.
-    private var platformPager: some View {
+    private func platformPager(_ layout: ControlScreenLayout) -> some View {
         TabView(selection: $selectedPlatformIndex) {
             ForEach(Array(appController.platforms.enumerated()), id: \.element.id) { index, platform in
-                PlatformControl(
-                    platform: platform,
-                    state: Binding(
-                        get: { appController.states[platform.id] ?? appController.lastKnownStates[platform.id] ?? AppState(title: "", subtitle: "") },
-                        set: { appController.states[platform.id] = $0 }
-                    ),
-                    pageIndex: index,
-                    pageCount: appController.platforms.count,
-                    selectedIndex: selectedPlatformIndex,
-                    selectedName: appController.platforms[safe: selectedPlatformIndex]?.name ?? "",
-                    onSelectPage: { selectPlatform(at: $0) },
-                    titleFocus: $focusedPlatformId,
-                    macOSVersion: connectionManager.macOSVersion,
-                    onStopUsing: { stopUsing($0) }
-                )
-                .padding(.top, isPhoneLandscape ? 0 : -54)
-
+                GeometryReader { page in
+                    PlatformControl(
+                        platform: platform,
+                        state: Binding(
+                            get: { appController.states[platform.id] ?? appController.lastKnownStates[platform.id] ?? AppState(title: "", subtitle: "") },
+                            set: { appController.states[platform.id] = $0 }
+                        ),
+                        pageIndex: index,
+                        pageCount: appController.platforms.count,
+                        selectedIndex: selectedPlatformIndex,
+                        selectedName: appController.platforms[safe: selectedPlatformIndex]?.name ?? "",
+                        onSelectPage: { selectPlatform(at: $0) },
+                        titleFocus: $focusedPlatformId,
+                        macOSVersion: connectionManager.macOSVersion,
+                        onStopUsing: { stopUsing($0) },
+                        layout: layout.inPage(at: page.frame(in: .named(Self.space)).minY)
+                    )
+                }
                 .environmentObject(appController)
                 .tag(index)
                 .onAppear {
@@ -185,7 +186,23 @@ struct ControlView: View, SSHConnectedView {
                 }
             }
         }
-        .tabViewStyle(.page)
+        // The pager's dots centre on it, which a top-to-bottom fold runs
+        // through, so that posture shows the same control over the controls.
+        .tabViewStyle(.page(indexDisplayMode: layout.controlsLeading > 0 ? .never : .automatic))
+        .overlay(alignment: .bottom) {
+            if layout.controlsLeading > 0 {
+                PageControl(
+                    count: appController.platforms.count,
+                    selected: Binding(
+                        get: { selectedPlatformIndex },
+                        set: { index in withAnimation { selectedPlatformIndex = index } }
+                    )
+                )
+                .padding(.leading, layout.controlsLeading)
+                // Where the pager puts its own.
+                .padding(.bottom, 14)
+            }
+        }
         .onChange(of: selectedPlatformIndex) { _, newValue in
             guard let platform = appController.platforms[safe: newValue] else { return }
             savedConnections.updateLastViewedPlatform(host, platform: platform.id)
@@ -211,10 +228,10 @@ struct ControlView: View, SSHConnectedView {
         // The dots ride a fixed inset above the pager's bottom edge,
         // so lowering them means extending that edge below its slot.
         // The pages carry matching clearance — see PlatformControl.
-        .padding(.top, isPhoneLandscape ? 0 : -24)
+        .padding(.top, layout.isLandscape ? 0 : -24)
     }
 
-    private var volumeRow: some View {
+    private func volumeRow(_ layout: ControlScreenLayout) -> some View {
         VStack(alignment: .center) {
             HStack(spacing: 0){
                 Button{
@@ -266,7 +283,8 @@ struct ControlView: View, SSHConnectedView {
             }
         }
         .padding(.horizontal)
-        .frame(maxWidth: 500, maxHeight: isPhoneLandscape ? 10 : nil)
+        .frame(maxWidth: 500, maxHeight: layout.isLandscape ? 10 : nil)
+        .padding(.leading, layout.controlsLeading)
     }
 
     /// Desaturates and blocks the controls while the connection is unhealthy.
@@ -369,20 +387,20 @@ struct ControlView: View, SSHConnectedView {
     }
 
 
-    var body: some View {
+    private func controls(_ layout: ControlScreenLayout) -> some View {
         ZStack {
             VStack() {
                 VStack {
                     // Landscape gives its centring whitespace to the pages,
                     // which set their own spacing (see PlatformControl).
-                    if !isPhoneLandscape {
+                    if !layout.isLandscape {
                         Spacer()
                     }
-                    platformPager
+                    platformPager(layout)
                 }
                 // No spacer in portrait: the pager fills down to the volume row.
-                volumeRow
-                if !isPhoneLandscape {
+                volumeRow(layout)
+                if !layout.isLandscape {
                     Spacer(minLength: 20)
                 }
             }
@@ -392,8 +410,19 @@ struct ControlView: View, SSHConnectedView {
             disconnectedOverlay
         }
         // Landscape gives its vertical margins to the pages.
-        .padding(.vertical, isPhoneLandscape ? 0 : 16)
-        .padding(.bottom, isPhoneLandscape ? 8 : 0)
+        .padding(.vertical, layout.isLandscape ? 0 : 16)
+        .padding(.bottom, layout.isLandscape ? 8 : 0)
+    }
+
+    var body: some View {
+        GeometryReader { proxy in
+            controls(ControlScreenLayout(
+                size: proxy.size,
+                fold: proxy.fold,
+                isRegular: horizontalSizeClass == .regular && verticalSizeClass == .regular
+            ))
+        }
+        .coordinateSpace(.named(Self.space))
         // The key pad's soft keyboard covers the lower controls rather than
         // squeezing the pager into the space above it.
         .ignoresSafeArea(.keyboard)
