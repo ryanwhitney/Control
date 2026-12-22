@@ -562,6 +562,10 @@ struct TrackpadGestures {
 ///  * It takes off: a twelfth of a second in, a gentle flick is going about
 ///    twice as fast as the fingers were, a hard one slower than they were.
 ///  * It stops short, still moving a pixel or two a frame.
+///
+/// One departure: past `easedAbove` the glide's speed counts half. A phone
+/// flick reaches its top speed far more easily than a trackpad's does, and
+/// the hardest ran away in a browser.
 struct ScrollGlide {
     private let direction: CGVector
     /// Along `direction`, in Mac pixels per second, on the slowing curve.
@@ -573,6 +577,7 @@ struct ScrollGlide {
     private static let settling: TimeInterval = 10.0 / 120
     private static let stopSpeed = 150.0
     private static let step: TimeInterval = 1.0 / 480
+    private static let easedAbove = 8000.0
 
     init(liftVelocity: CGVector) {
         let lift = hypot(liftVelocity.dx, liftVelocity.dy)
@@ -590,8 +595,12 @@ struct ScrollGlide {
         for _ in 0..<Int((Self.settling / Self.step).rounded()) {
             start *= exp(Self.slowing(at: start) * Self.step)
         }
-        speed = start
-        surplus = first - start
+        speed = Self.eased(start)
+        surplus = Self.eased(first) - speed
+    }
+
+    private static func eased(_ speed: Double) -> Double {
+        speed <= easedAbove ? speed : easedAbove + (speed - easedAbove) / 2
     }
 
     var isOver: Bool { speed < Self.stopSpeed }

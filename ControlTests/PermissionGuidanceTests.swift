@@ -78,12 +78,23 @@ struct PermissionGuidanceTests {
         let needs = Dictionary(uniqueKeysWithValues: PlatformRegistry.allPlatforms.map { ($0.id, $0.assistiveAccessNeed) })
         #expect(needs.filter { $0.value != AssistiveAccessNeed.none } == [
             "keyboard": everyApp,
-            "trackpad": .allApps(device: "trackpad", sends: "pointer movement"),
+            "trackpad": .allApps(device: "trackpad", sends: "trackpad gestures"),
             "tv": .ownApp,
             "iina": .ownApp,
             "mpv": .ownApp,
         ])
         #expect(PlatformRegistry.allPlatforms.needingFullControl.map(\.id) == ["trackpad", "keyboard"])
+    }
+
+    /// Keyboard and Trackpad start on only where granting them is the old
+    /// switch. A version not read yet counts as the newer kind, so nothing
+    /// that needs the warning is chosen before the Mac says it doesn't.
+    @Test func appsNeedingFullControlStartOffWhereThatMeansTheOverride() {
+        let platforms = PlatformRegistry.allPlatforms
+        let rest: Set = ["quicktime", "tv", "music"]
+        #expect(platforms.defaultSelection(on: before) == rest.union(["keyboard", "trackpad"]))
+        #expect(platforms.defaultSelection(on: after) == rest)
+        #expect(platforms.defaultSelection(on: nil) == rest)
     }
 
     /// A refused pointer event is silent, so Trackpad's status read is the
@@ -128,9 +139,9 @@ struct PermissionGuidanceTests {
     /// only list what the apps in play actually send.
     @Test func theAssuranceClaimsOnlyWhatIsSent() {
         #expect(FullControlCopy(platforms: [KeyboardApp()]).facts(mentioningRest: false)
-            .contains { $0.headline == "Control uses it only for your key presses" })
+            .contains { $0.headline == "Control uses it for your key presses" })
         #expect(FullControlCopy(platforms: [KeyboardApp(), TrackpadApp()]).facts(mentioningRest: false)
-            .contains { $0.headline == "Control uses it only for your key presses and pointer movement" })
+            .contains { $0.headline == "Control uses it for your key presses and trackpad gestures" })
     }
 
     @Test func ownAppStepsNameTheApp() {

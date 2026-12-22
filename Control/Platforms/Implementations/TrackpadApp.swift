@@ -12,7 +12,7 @@ struct TrackpadApp: AppPlatform {
     let id = "trackpad"
     let name = "Trackpad"
     let listDescription: String? = "Moves the pointer on your Mac."
-    let defaultEnabled = false
+    let defaultEnabled = true
     let controlStyle: ControlStyle = .trackpad
 
     var supportedActions: [ActionConfig] { [] }
@@ -20,7 +20,7 @@ struct TrackpadApp: AppPlatform {
     var fetchStateIsSelfGuarding: Bool { true }
     var targetsFrontmostApp: Bool { true }
 
-    var assistiveAccessNeed: AssistiveAccessNeed { .allApps(device: "trackpad", sends: "pointer movement") }
+    var assistiveAccessNeed: AssistiveAccessNeed { .allApps(device: "trackpad", sends: "trackpad gestures") }
 
     private let readout = KeyboardApp()
 

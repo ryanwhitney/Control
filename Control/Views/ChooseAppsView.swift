@@ -38,6 +38,7 @@ struct ChooseAppsView: View, SSHConnectedView {
     }
 
     @State private var selectedPlatforms: Set<String> = []
+    @State private var switchedByHand: Set<String> = []
     @State private var _showingConnectionLostAlert = false
     @State private var _showingError = false
     @State private var _connectionError: (title: String, message: String)?
@@ -65,13 +66,7 @@ struct ChooseAppsView: View, SSHConnectedView {
                         HStack {
                             Toggle(isOn: Binding(
                                 get: { selectedPlatforms.contains(platform.id) },
-                                set: { isSelected in
-                                    if isSelected {
-                                        selectedPlatforms.insert(platform.id)
-                                    } else {
-                                        selectedPlatforms.remove(platform.id)
-                                    }
-                                }
+                                set: { select(platform.id, $0) }
                             )) {
                                 VStack(alignment: .leading, spacing: 4) {
                                     HStack(spacing: platform.id == "keyboard" ? 4 : 10) {
@@ -115,11 +110,7 @@ struct ChooseAppsView: View, SSHConnectedView {
                         .background(.ultraThinMaterial.opacity(0.5))
                         .cornerRadius(14)
                         .onTapGesture {
-                            if selectedPlatforms.contains(platform.id) {
-                                selectedPlatforms.remove(platform.id)
-                            } else {
-                                selectedPlatforms.insert(platform.id)
-                            }
+                            select(platform.id, !selectedPlatforms.contains(platform.id))
                         }
                         .animation(.spring(), value: selectedPlatforms)
                     }
@@ -225,6 +216,9 @@ struct ChooseAppsView: View, SSHConnectedView {
         .onChange(of: initialSelection) { _, newValue in
             updateSelectedPlatforms()
         }
+        .onChange(of: connectionManager.macOSVersion) {
+            followDefaultsForVersion()
+        }
         .onChange(of: scenePhase, handleScenePhaseChange)
         .onDisappear {
             viewLog("ChooseAppsView: View disappeared", view: "ChooseAppsView")
@@ -272,7 +266,31 @@ struct ChooseAppsView: View, SSHConnectedView {
         if let initialSelection = initialSelection {
             selectedPlatforms = initialSelection
         } else {
-            selectedPlatforms = Set(availablePlatforms.filter { $0.defaultEnabled }.map { $0.id })
+            selectedPlatforms = availablePlatforms.defaultSelection(on: connectionManager.macOSVersion)
+            switchedByHand = []
+        }
+    }
+
+    private func select(_ id: String, _ isSelected: Bool) {
+        switchedByHand.insert(id)
+        if isSelected {
+            selectedPlatforms.insert(id)
+        } else {
+            selectedPlatforms.remove(id)
+        }
+    }
+
+    /// The Mac's version can arrive after the list. On a new setup, the
+    /// defaults it decides go to the apps nobody has switched by hand.
+    private func followDefaultsForVersion() {
+        guard !isReconfiguration else { return }
+        let defaults = availablePlatforms.defaultSelection(on: connectionManager.macOSVersion)
+        for platform in availablePlatforms.needingFullControl where !switchedByHand.contains(platform.id) {
+            if defaults.contains(platform.id) {
+                selectedPlatforms.insert(platform.id)
+            } else {
+                selectedPlatforms.remove(platform.id)
+            }
         }
     }
 }

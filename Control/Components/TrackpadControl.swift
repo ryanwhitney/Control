@@ -300,7 +300,6 @@ final class TrackpadTouchView: UIView, UIGestureRecognizerDelegate {
     private lazy var elsewhere = ElsewhereTouchRecognizer(owner: self)
     private var pagers: [UIScrollView] = []
     private var lastMoveFed: TimeInterval = 0
-    private var trace: TouchTrace?
     /// The surface's own shape: the view is wider, and the glows aren't.
     private let glowClip: CALayer = {
         let layer = CALayer()
@@ -426,7 +425,6 @@ final class TrackpadTouchView: UIView, UIGestureRecognizerDelegate {
             most: gestures.isCommitted ? TrackpadTouchAdmission<UITouch>.pair : 4
         )
         guard !activeTouches.isEmpty else { return }
-        note(event, landed: touches.count)
         elsewhere.claimIfTracking(activeTouches)
         if wasIdle {
             stopCoasting()
@@ -444,7 +442,6 @@ final class TrackpadTouchView: UIView, UIGestureRecognizerDelegate {
             guard time != lastMoveFed else { return }
             lastMoveFed = time
         }
-        note(event)
         feed(event)
     }
 
@@ -452,54 +449,13 @@ final class TrackpadTouchView: UIView, UIGestureRecognizerDelegate {
         let wereActive = !activeTouches.isDisjoint(with: touches)
         admission.ended(touches)
         if wereActive { feed(event) }
-        finishTrace()
     }
 
     fileprivate func cancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
-        trace?.cancels += 1
-        defer { finishTrace() }
         guard admission.cancelled(touches) else { return }
         guard !activeTouches.isEmpty else { return cancelGesture() }
         gestures.ruleOutTap()
         feed(event)
-    }
-
-    /// For the debug log: whether the phone hands over the touches of three
-    /// or more fingers as they happen, and what was made of them.
-    private struct TouchTrace {
-        let start: CFTimeInterval
-        var landings: [Int] = []
-        var most = 0
-        var mostCounted = 0
-        var updates = 0
-        var lastUpdate: CFTimeInterval
-        var longestGap: TimeInterval = 0
-        var worstLag: TimeInterval = 0
-        var pressedAfter: TimeInterval?
-        var cancels = 0
-        var did: Set<String> = []
-    }
-
-    private func note(_ event: UIEvent?, landed: Int = 0) {
-        let now = CACurrentMediaTime()
-        var trace = trace ?? TouchTrace(start: now, lastUpdate: now)
-        if landed > 0 { trace.landings += Array(repeating: Int(((now - trace.start) * 1000).rounded()), count: landed) }
-        trace.most = max(trace.most, admission.active.count + admission.extra.count)
-        trace.mostCounted = max(trace.mostCounted, admission.active.count)
-        trace.updates += 1
-        trace.longestGap = max(trace.longestGap, now - trace.lastUpdate)
-        trace.lastUpdate = now
-        if let time = event?.timestamp { trace.worstLag = max(trace.worstLag, now - time) }
-        self.trace = trace
-    }
-
-    private func finishTrace() {
-        guard let trace, admission.active.isEmpty, admission.extra.isEmpty else { return }
-        self.trace = nil
-        guard trace.most >= 3 else { return }
-        func ms(_ interval: TimeInterval) -> Int { Int((interval * 1000).rounded()) }
-        let press = trace.pressedAfter.map { "pressed after \(ms($0)) ms" } ?? "no press"
-        appControllerLog("🖱️ Trackpad: \(trace.most) fingers, \(trace.mostCounted) counted, landed at \(trace.landings) ms, \(press), did \(trace.did.sorted()), \(trace.updates) updates over \(ms(trace.lastUpdate - trace.start)) ms, longest gap \(ms(trace.longestGap)) ms, worst delivery lag \(ms(trace.worstLag)) ms, \(trace.cancels) cancelled, threeFingerDrags \(threeFingerDrags)")
     }
 
     /// Ends whatever is in progress without a click, letting go of a drag.
@@ -629,20 +585,6 @@ final class TrackpadTouchView: UIView, UIGestureRecognizerDelegate {
 
     private func emit(_ ops: [PointerOp], at time: CFTimeInterval) {
         guard !ops.isEmpty else { return }
-        if var trace {
-            if ops.contains(.press), trace.pressedAfter == nil { trace.pressedAfter = CACurrentMediaTime() - trace.start }
-            for op in ops {
-                switch op {
-                case .move: trace.did.insert(gestures.isDragging ? "drag" : "move")
-                case .scroll: trace.did.insert("scroll")
-                case .magnify: trace.did.insert("zoom")
-                case .rotate: trace.did.insert("rotate")
-                case .missionControl: trace.did.insert("mission control")
-                case .click, .press, .release: break
-                }
-            }
-            self.trace = trace
-        }
         if ops.contains(.press) {
             dragFeedback.impactOccurred()
         } else if ops.contains(where: \.isClick) || ops.contains(.missionControl) {

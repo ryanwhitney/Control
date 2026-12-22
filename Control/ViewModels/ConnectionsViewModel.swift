@@ -546,6 +546,8 @@ class ConnectionsViewModel: ObservableObject {
         )
 
         viewLog("✓ ConnectionsViewModel: Connection verified successfully", view: "ConnectionsViewModel")
+        // Ahead of the next screen, whose defaults depend on it.
+        connectionManager.loadMacOSVersionIfNeeded()
     }
 
     private func handleConnectionError(error: Error, computer: Connection) {

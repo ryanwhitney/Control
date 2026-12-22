@@ -12,8 +12,8 @@ struct ControlView: View, SSHConnectedView {
     }
 
     /// A connection set up before Keyboard existed: it has a saved app list and
-    /// Keyboard isn't in it. An empty list doesn't count — the platforms then
-    /// come from the defaults, which include Keyboard.
+    /// Keyboard isn't in it. An empty list doesn't count: the platforms then
+    /// come from the defaults.
     private var isPreKeyboardConnection: Bool {
         !enabledPlatforms.isEmpty && !enabledPlatforms.contains("keyboard")
     }
@@ -110,7 +110,7 @@ struct ControlView: View, SSHConnectedView {
         var currentPlatforms = enabledPlatforms
         
         if currentPlatforms.isEmpty {
-            let defaultRegistry = PlatformRegistry()
+            let defaultRegistry = PlatformRegistry(macOSVersion: connectionManager.macOSVersion)
             currentPlatforms = defaultRegistry.enabledPlatforms
             viewLog("No saved platforms for host, using defaults: \(currentPlatforms)", view: "ControlView")
         }
@@ -121,6 +121,21 @@ struct ControlView: View, SSHConnectedView {
         viewLog("Updating AppController with \(newRegistry.activePlatforms.count) active platforms: \(newRegistry.activePlatforms.map { $0.name })", view: "ControlView")
         
         appController.updatePlatformRegistry(newRegistry)
+    }
+
+    /// A Mac saved with no apps shows the defaults, and which those are can
+    /// change once its version is known.
+    private func followDefaultsForVersion() {
+        guard enabledPlatforms.isEmpty else { return }
+        let defaults = PlatformRegistry(macOSVersion: connectionManager.macOSVersion).activePlatforms
+        guard defaults.map(\.id) != appController.platforms.map(\.id) else { return }
+        let showing = appController.platforms[safe: selectedPlatformIndex]?.id
+        updateAppControllerPlatforms()
+        selectedPlatformIndex = appController.platforms.firstIndex { $0.id == showing } ?? 0
+        let visiblePlatformId = appController.platforms[safe: selectedPlatformIndex]?.id
+        Task {
+            await appController.performInitialRefresh(visiblePlatformId: visiblePlatformId)
+        }
     }
     
     enum ConnectionStatus: Hashable {
@@ -470,6 +485,9 @@ struct ControlView: View, SSHConnectedView {
         }
         .onChange(of: scenePhase) { oldPhase, newPhase in
             handleScenePhaseChange(from: oldPhase, to: newPhase)
+        }
+        .onChange(of: connectionManager.macOSVersion) {
+            followDefaultsForVersion()
         }
         .onDisappear {
             viewLog("View disappeared", view: "ControlView")

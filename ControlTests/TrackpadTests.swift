@@ -1640,7 +1640,8 @@ struct StreamingPointerTests {
         #expect(stream.written.isEmpty)
         opener.lineHandlers[0]("r")
         await settle()
-        #expect(stream.written == "m 9000.0 5.00 1.00\nc 9000.0 0 1\ns 9000.0 0.00 5.00 1\nm 9000.0 2.00 2.00\n")
+        // A keep-alive may already have followed: the scroll is still open.
+        #expect(stream.written.hasPrefix("m 9000.0 5.00 1.00\nc 9000.0 0 1\ns 9000.0 0.00 5.00 1\nm 9000.0 2.00 2.00\n"))
         _ = pointer.send([.move(dx: 1, dy: 1)], at: 9.5, via: opener.open)
         #expect(stream.written.hasSuffix("m 9500.0 1.00 1.00\n"), "once ready, ops go as they come")
     }

@@ -49,11 +49,12 @@ struct PagerSwipeReach: UIViewControllerRepresentable {
         }
 
         func reach() {
+            // Earlier systems only go back from the edge, and on them the
+            // volume slider loses its drags to a pager listening this widely.
+            guard #available(iOS 26.0, *) else { return }
             guard isShowing, let navigation = navigationController else { return }
             self.navigation = navigation
-            if #available(iOS 26.0, *) {
-                navigation.interactiveContentPopGestureRecognizer?.isEnabled = false
-            }
+            navigation.interactiveContentPopGestureRecognizer?.isEnabled = false
             let found = navigation.topViewController.flatMap { Self.pager(in: $0.view) }
             if found === pager, borrowed?.view === navigation.view { return }
             returnPan()

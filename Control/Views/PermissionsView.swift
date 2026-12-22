@@ -15,8 +15,8 @@ enum PlatformPermissionState: Equatable {
         case .checking: return "checking"
         case .granted: return "permission granted"
         case .failed(.automation): return "app control permission needed"
-        case .failed(.accessibility): return "key press permission needed"
-        case .failed(.accessibilityLimited): return "key press permission limited to certain apps"
+        case .failed(.accessibility): return "device control permission needed"
+        case .failed(.accessibilityLimited): return "device control permission limited to certain apps"
         case .failed(nil): return "permission check timed out"
         }
     }

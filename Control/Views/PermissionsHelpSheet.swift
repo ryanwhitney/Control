@@ -18,7 +18,7 @@ struct PermissionsHelpSheet: View {
         case .automation:
             return "Your Mac asks permission for each app Control works with. You only have to do this once."
         case .accessibility, .accessibilityLimited:
-            return "These controls need permission to send key presses to your Mac. You only have to do this once."
+            return "These controls need permission to control your Mac’s keyboard and pointer. You only have to do this once."
         }
     }
     
