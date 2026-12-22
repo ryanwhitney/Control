@@ -434,6 +434,7 @@ struct ControlView: View, SSHConnectedView {
         .toolbarTitleDisplayMode(.inline)
         .toolbarRole(.editor)
         .id(enabledPlatforms) // Force recreation when platforms change
+        .background(PagerSwipeReach(pagerIdentity: enabledPlatforms))
         .toolbar { controlToolbar }
         .onAppear {
             viewLog("View appeared", view: "ControlView")
