@@ -40,14 +40,14 @@ struct TrackpadControl: View {
         if isCompact {
             GeometryReader { proxy in
                 let size = Self.compactSize(in: proxy.size)
-                surface
+                surface(sideBand: Self.sideBand(for: size, in: proxy.size))
                     .frame(width: size.width, height: size.height)
                     .frame(width: proxy.size.width, height: proxy.size.height)
             }
         } else {
             GeometryReader { proxy in
                 let size = Self.stackedSize(in: proxy.size, scale: sizeScale)
-                surface
+                surface(sideBand: Self.sideBand(for: size, in: proxy.size))
                     .frame(width: size.width, height: size.height)
                     .frame(width: proxy.size.width, height: proxy.size.height)
             }
@@ -58,22 +58,34 @@ struct TrackpadControl: View {
         }
     }
 
-    private var surface: some View {
-        TrackpadSurface(
-            isEnabled: isVisible,
-            glowTint: UIColor(preferences.tintColorValue),
-            onOps: send,
-            onTouchingChanged: { isTouching = $0 }
-        )
-            .background {
+    /// The second finger of a scroll often lands just off the surface, so
+    /// touches are taken from this far beside it too (see
+    /// `TrackpadTouchAdmission`). Short of the screen's edge, where the hand
+    /// holding the phone rests.
+    private static let maxSideBand: CGFloat = 44
+
+    private static func sideBand(for surface: CGSize, in available: CGSize) -> CGFloat {
+        min(maxSideBand, max(0, (available.width - surface.width) / 2))
+    }
+
+    private func surface(sideBand: CGFloat) -> some View {
+        RoundedRectangle(cornerRadius: Self.cornerRadius, style: .continuous)
+            .fill(.tint.opacity(isTouching ? 0.20 : 0.15))
+            .overlay {
                 RoundedRectangle(cornerRadius: Self.cornerRadius, style: .continuous)
-                    .fill(.tint.opacity(isTouching ? 0.20 : 0.15))
-                    .overlay {
-                        RoundedRectangle(cornerRadius: Self.cornerRadius, style: .continuous)
-                            .strokeBorder(.tint.opacity(0.05), lineWidth: 1)
-                    }
+                    .strokeBorder(.tint.opacity(0.05), lineWidth: 1)
             }
-            .clipShape(RoundedRectangle(cornerRadius: Self.cornerRadius, style: .continuous))
+            .overlay {
+                TrackpadSurface(
+                    isEnabled: isVisible,
+                    glowTint: UIColor(preferences.tintColorValue),
+                    sideBand: sideBand,
+                    cornerRadius: Self.cornerRadius,
+                    onOps: send,
+                    onTouchingChanged: { isTouching = $0 }
+                )
+                .padding(.horizontal, -sideBand)
+            }
             .animation(.easeOut(duration: 0.12), value: isTouching)
             .accessibilityElement()
             .accessibilityLabel("Trackpad")
@@ -134,23 +146,30 @@ struct TrackpadControl: View {
 private struct TrackpadSurface: UIViewRepresentable {
     let isEnabled: Bool
     let glowTint: UIColor
+    let sideBand: CGFloat
+    let cornerRadius: CGFloat
     let onOps: ([PointerOp], CFTimeInterval) -> Void
     let onTouchingChanged: (Bool) -> Void
 
     func makeUIView(context: Context) -> TrackpadTouchView {
         let view = TrackpadTouchView()
         view.glowTint = glowTint
+        view.sideBand = sideBand
+        view.surfaceCornerRadius = cornerRadius
         view.onOps = onOps
         view.onTouchingChanged = onTouchingChanged
+        view.observesTouchesElsewhere = isEnabled
         return view
     }
 
     func updateUIView(_ view: TrackpadTouchView, context: Context) {
         if view.glowTint != glowTint { view.glowTint = glowTint }
+        if view.sideBand != sideBand { view.sideBand = sideBand }
         view.onOps = onOps
         view.onTouchingChanged = onTouchingChanged
         // Deferred: cancelling reports back into SwiftUI state, which can't
         // change mid-update.
+        view.observesTouchesElsewhere = isEnabled
         if !isEnabled {
             DispatchQueue.main.async { view.cancelGesture() }
         }
@@ -161,7 +180,78 @@ private struct TrackpadSurface: UIViewRepresentable {
     }
 }
 
-final class TrackpadTouchView: UIView {
+/// Watches the touches that land anywhere but on the trackpad's own view,
+/// from the window. It stays out of their way until the trackpad takes one
+/// as a scroll's second finger; then it claims that finger, so the button or
+/// page under it doesn't act on it too.
+private final class ElsewhereTouchRecognizer: UIGestureRecognizer, UIGestureRecognizerDelegate {
+    private weak var owner: TrackpadTouchView?
+    private var tracked = Set<UITouch>()
+    private var claimed = Set<UITouch>()
+
+    init(owner: TrackpadTouchView) {
+        self.owner = owner
+        super.init(target: nil, action: nil)
+        delegate = self
+        // Only watching: nothing may wait on this to make up its mind.
+        delaysTouchesEnded = false
+    }
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        touch.view !== owner
+    }
+
+    /// The pager or a button taking a finger mustn't stop this watching the rest.
+    override func canBePrevented(by preventingGestureRecognizer: UIGestureRecognizer) -> Bool { false }
+
+    /// The trackpad is acting on these. Any that are this recognizer's are
+    /// taken from whatever they landed on.
+    func claimIfTracking(_ touches: Set<UITouch>) {
+        let mine = touches.intersection(tracked)
+        guard !mine.isEmpty else { return }
+        claimed.formUnion(mine)
+        if state == .possible { state = .began }
+    }
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+        tracked.formUnion(touches)
+        owner?.began(touches.map { ($0, .away) }, with: event)
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
+        owner?.moved(touches, with: event)
+        if state == .began || state == .changed { state = .changed }
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
+        owner?.ended(touches, with: event)
+        finish(touches, cancelled: false)
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) {
+        owner?.cancelled(touches, with: event)
+        finish(touches, cancelled: true)
+    }
+
+    private func finish(_ touches: Set<UITouch>, cancelled: Bool) {
+        tracked.subtract(touches)
+        claimed.subtract(touches)
+        if state == .began || state == .changed {
+            if claimed.isEmpty { state = cancelled ? .cancelled : .ended }
+        } else if tracked.isEmpty, state == .possible {
+            state = .failed
+        }
+    }
+
+    override func reset() {
+        super.reset()
+        if !tracked.isEmpty { owner?.ended(tracked, with: nil) }
+        tracked.removeAll()
+        claimed.removeAll()
+    }
+}
+
+final class TrackpadTouchView: UIView, UIGestureRecognizerDelegate {
     /// With the time they happened, on the touch clock (`CACurrentMediaTime`).
     var onOps: ([PointerOp], CFTimeInterval) -> Void = { _, _ in }
     var onTouchingChanged: (Bool) -> Void = { _ in }
@@ -170,8 +260,35 @@ final class TrackpadTouchView: UIView {
         didSet { prepareGlow() }
     }
 
+    /// How far the view reaches past the surface on each side.
+    var sideBand: CGFloat = 0 {
+        didSet { setNeedsLayout() }
+    }
+    var surfaceCornerRadius: CGFloat = 0 {
+        didSet { glowClip.cornerRadius = surfaceCornerRadius }
+    }
+
+    /// Off while the page isn't the one showing: its neighbours in the
+    /// pager stay in the window.
+    var observesTouchesElsewhere = true {
+        didSet { elsewhere.isEnabled = observesTouchesElsewhere }
+    }
+
     private var gestures = TrackpadGestures()
-    private var activeTouches = Set<UITouch>()
+    private var admission = TrackpadTouchAdmission<UITouch>()
+    private var activeTouches: Set<UITouch> { admission.active }
+    /// Touches on the rest of the screen: the second finger of a scroll can
+    /// land well off the surface.
+    private lazy var elsewhere = ElsewhereTouchRecognizer(owner: self)
+    private var pagers: [UIScrollView] = []
+    private var lastMoveFed: TimeInterval = 0
+    /// The surface's own shape: the view is wider, and the glows aren't.
+    private let glowClip: CALayer = {
+        let layer = CALayer()
+        layer.masksToBounds = true
+        layer.cornerCurve = .continuous
+        return layer
+    }()
     private var glows: [ObjectIdentifier: JellyGlow] = [:]
     private var glowImage: CGImage?
     private var glowImageColor: UIColor?
@@ -198,13 +315,34 @@ final class TrackpadTouchView: UIView {
         recognizer.cancelsTouchesInView = false
         recognizer.delaysTouchesEnded = false
         recognizer.maximumNumberOfTouches = 5
+        recognizer.delegate = self
         return recognizer
     }()
+
+    private var surfaceFrame: CGRect { bounds.insetBy(dx: sideBand, dy: 0) }
+
+    private func isOnSurface(_ touch: UITouch) -> Bool {
+        surfaceFrame.contains(touch.location(in: self))
+    }
+
+    /// A finger alone beside the surface isn't held back from the pager.
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        admission.claims(onSurface: isOnSurface(touch))
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        glowClip.frame = surfaceFrame
+        CATransaction.commit()
+    }
 
     override init(frame: CGRect) {
         super.init(frame: frame)
         isMultipleTouchEnabled = true
         backgroundColor = .clear
+        layer.addSublayer(glowClip)
         addGestureRecognizer(pagerBlocker)
         // The tint can differ between light and dark.
         registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (view: TrackpadTouchView, _) in
@@ -218,48 +356,89 @@ final class TrackpadTouchView: UIView {
 
     override func didMoveToWindow() {
         super.didMoveToWindow()
-        guard window != nil else {
+        elsewhere.view?.removeGestureRecognizer(elsewhere)
+        pagers = []
+        guard let window else {
             cancelGesture()
             glowLink?.invalidate()
             glowLink = nil
             return
         }
+        window.addGestureRecognizer(elsewhere)
         prepareGlow()
         var ancestor = superview
         while let view = ancestor {
             if let scrollView = view as? UIScrollView {
                 scrollView.panGestureRecognizer.require(toFail: pagerBlocker)
+                pagers.append(scrollView)
             }
             ancestor = view.superview
         }
     }
 
+    /// A finger waiting off the surface that the pager is already moving
+    /// with is swiping pages, not starting a scroll.
+    private var pagerIsSwiping: Bool {
+        pagers.contains { [.began, .changed].contains($0.panGestureRecognizer.state) }
+    }
+
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
-        if activeTouches.isEmpty {
-            stopCoasting()
-            clickFeedback.prepare()
-        }
-        activeTouches.formUnion(touches)
-        feed(event)
+        began(touches.map { ($0, isOnSurface($0) ? .surface : .beside) }, with: event)
     }
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
-        feed(event)
+        moved(touches, with: event)
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
-        activeTouches.subtract(touches)
-        feed(event)
+        ended(touches, with: event)
     }
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
-        cancelGesture()
+        cancelled(touches, with: event)
+    }
+
+    fileprivate func began(_ touches: [(touch: UITouch, place: TrackpadTouchAdmission<UITouch>.Place)], with event: UIEvent?) {
+        let wasIdle = activeTouches.isEmpty
+        admission.began(touches, at: event?.timestamp ?? CACurrentMediaTime(), adoptsWaiting: !pagerIsSwiping)
+        guard !activeTouches.isEmpty else { return }
+        elsewhere.claimIfTracking(activeTouches)
+        if wasIdle {
+            stopCoasting()
+            clickFeedback.prepare()
+        }
+        feed(event)
+        if !admission.extra.isEmpty { gestures.ruleOutTap() }
+    }
+
+    fileprivate func moved(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard !activeTouches.isDisjoint(with: touches) else { return }
+        // One event reaches here twice when fingers on and off the view both
+        // moved. A second reading would count as a moment of standing still.
+        if let time = event?.timestamp {
+            guard time != lastMoveFed else { return }
+            lastMoveFed = time
+        }
+        feed(event)
+    }
+
+    fileprivate func ended(_ touches: Set<UITouch>, with event: UIEvent?) {
+        let wereActive = !activeTouches.isDisjoint(with: touches)
+        admission.ended(touches)
+        if wereActive { feed(event) }
+    }
+
+    fileprivate func cancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard admission.cancelled(touches) else { return }
+        guard !activeTouches.isEmpty else { return cancelGesture() }
+        gestures.ruleOutTap()
+        feed(event)
     }
 
     /// Ends whatever is in progress without a click, letting go of a drag.
     func cancelGesture() {
         let wasTouching = gestures.isTouching
-        activeTouches.removeAll()
+        admission.reset()
         stopCoasting()
         emit(gestures.cancel(), at: CACurrentMediaTime())
         updateGlows()
@@ -271,6 +450,10 @@ final class TrackpadTouchView: UIView {
         let time = event?.timestamp ?? CACurrentMediaTime()
         let points = activeTouches.map { $0.location(in: self) }
         emit(gestures.update(touches: points, at: time), at: time)
+        if let followUp = gestures.takeTapFollowUp() {
+            func ms(_ interval: TimeInterval) -> Int { Int((interval * 1000).rounded()) }
+            appControllerLog("🖱️ Trackpad: touched \(ms(followUp.sinceTap)) ms after a tap, moved after \(ms(followUp.heldFor)) ms: \(followUp.dragged ? "drag" : "pointer")")
+        }
         updateGlows()
         if gestures.isTouching != wasTouching { onTouchingChanged(gestures.isTouching) }
         if gestures.coastVelocity != nil { startCoasting() }
@@ -281,7 +464,7 @@ final class TrackpadTouchView: UIView {
     private func updateGlows() {
         let live = Dictionary(uniqueKeysWithValues: activeTouches.map { (ObjectIdentifier($0), $0) })
         for (id, touch) in live {
-            let location = touch.location(in: self)
+            let location = touch.location(in: self).applying(CGAffineTransform(translationX: -sideBand, y: 0))
             if let glow = glows[id] {
                 glow.target = location
             } else {
@@ -312,7 +495,7 @@ final class TrackpadTouchView: UIView {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         layer.position = location
-        self.layer.addSublayer(layer)
+        glowClip.addSublayer(layer)
         CATransaction.commit()
         fade(layer, in: true)
         return JellyGlow(layer: layer, at: location)

@@ -97,11 +97,17 @@ enum PointerScript {
         "TP.clamp=function(x,y,c){var s=$.NSScreen.screens,H=s.objectAtIndex(0).frame.size.height,b=null;for(var i=0;i<s.count;i++){var f=s.objectAtIndex(i).frame,l=f.origin.x,t=H-f.origin.y-f.size.height,w=f.size.width,h=f.size.height;if(x>=l&&x<l+w&&y>=t&&y<t+h)return {x:x,y:y};if(c.x>=l&&c.x<=l+w&&c.y>=t&&c.y<=t+h)b=[l,t,w,h]}if(!b)return c;return {x:Math.min(Math.max(x,b[0]),b[0]+b[2]-1),y:Math.min(Math.max(y,b[1]),b[1]+b[3]-1)}}",
         "TP.post=function(e){$.CGEventPost(0,e);$.CFRelease(e)}",
         // Fields 1, 4 and 5: click state, then the deltas that games and
-        // pointer-lock apps read instead of the position.
-        "TP.mouse=function(t,p,b,n,dx,dy){var e=$.CGEventCreateMouseEvent(null,t,$.CGPointMake(p.x,p.y),b);if(n)$.CGEventSetIntegerValueField(e,1,n);if(dx||dy){$.CGEventSetIntegerValueField(e,4,Math.round(dx));$.CGEventSetIntegerValueField(e,5,Math.round(dy))}TP.post(e)}",
-        // 5 is a plain move, 6 a move with the left button down.
-        "TP.m=function(dx,dy,held){var c=TP.cur(),p=TP.clamp(c.x+dx,c.y+dy,c);TP.seen=TP.h;TP.last=p;TP.mouse(held?6:5,p,0,0,dx,dy);return 1}",
-        "TP.c=function(b,n){var p=TP.cur(),d=b?3:1;TP.mouse(d,p,b,n);TP.mouse(d+1,p,b,n);return 1}",
+        // pointer-lock apps read instead of the position, in whole points.
+        "TP.mouse=function(t,p,b,n,dx,dy){var e=$.CGEventCreateMouseEvent(null,t,$.CGPointMake(p.x,p.y),b);if(n)$.CGEventSetIntegerValueField(e,1,n);if(dx||dy){$.CGEventSetIntegerValueField(e,4,dx);$.CGEventSetIntegerValueField(e,5,dy)}TP.post(e)}",
+        // 5 is a plain move, 6 a move with the left button down. The deltas
+        // are between rounded positions, so slow movement still adds up;
+        // rounding each fraction of a point would lose it.
+        "TP.m=function(dx,dy,held){var c=TP.cur(),p=TP.clamp(c.x+dx,c.y+dy,c);TP.seen=TP.h;TP.last=p;TP.mouse(held?6:5,p,0,0,Math.round(c.x+dx)-Math.round(c.x),Math.round(c.y+dy)-Math.round(c.y));return 1}",
+        // Half a click. The halves are kept apart, as a real button's are:
+        // what checks the button between events would miss an instant one.
+        "TP.k=function(b,n,down){TP.mouse((b?3:1)+(down?0:1),TP.cur(),b,n)}",
+        "TP.gap=20",
+        "TP.c=function(b,n){TP.k(b,n,1);$.NSThread.sleepForTimeInterval(TP.gap/1000);TP.k(b,n,0);return 1}",
         "TP.b=function(down){TP.mouse(down?1:2,TP.cur(),0,1);return 1}",
         // Pixel units (0), two axes; field 88 marks it continuous, as a
         // trackpad's is, so apps scroll smoothly rather than by lines.

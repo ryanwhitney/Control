@@ -43,12 +43,13 @@ enum PointerStreamScript {
     ///    samples still move the pointer every frame. Late ones chain behind
     ///    whatever is playing, at 1.5× speed, instead of jumping.
     ///  * Clicks and button changes wait for the movement before them, and
-    ///    movement after them waits for them.
+    ///    movement after them waits for them. A click's two halves are
+    ///    separate entries, `TP.gap` apart, so the loop never sleeps for one.
     ///  * A held button is let go after 1.5 s without input, and when stdin
     ///    ends, so a lost phone can't leave the Mac mid-drag.
     static let replayProgram = #"""
     var RP = {queue: [], segments: [], held: false, lastInput: 0, transits: [], delay: 30,
-              moveEnd: -1e9, scrollEnd: -1e9, moveP: -1e9, scrollP: -1e9, sx: 0, sy: 0,
+              moveEnd: -1e9, scrollEnd: -1e9, moveP: -1e9, scrollP: -1e9, sx: 0, sy: 0, clicking: null,
               buffer: '', late: 0, out: $.NSFileHandle.fileHandleWithStandardOutput}
     RP.now = function () { return $.NSProcessInfo.processInfo.systemUptime * 1000 }
     RP.say = function (s) { RP.out.writeData($(s + '\n').dataUsingEncoding($.NSUTF8StringEncoding)) }
@@ -91,9 +92,14 @@ enum PointerStreamScript {
         }
     }
     RP.act = function (v) {
-        if (v.k == 'c') TP.c(v.b, v.n)
+        if (v.k == 'c') { RP.clicking = v; TP.k(v.b, v.n, 1) }
+        else if (v.k == 'C') { RP.clicking = null; TP.k(v.b, v.n, 0) }
         else if (v.k == 'd') { RP.held = true; TP.b(1) }
         else if (v.k == 'u') { RP.held = false; TP.b(0) }
+    }
+    RP.letGo = function () {
+        if (RP.held) TP.b(0)
+        if (RP.clicking) TP.k(RP.clicking.b, RP.clicking.n, 0)
     }
     RP.tick = function () {
         var n = RP.now()
@@ -108,9 +114,12 @@ enum PointerStreamScript {
         if (k == 'k') return
         var p = RP.playout(parseFloat(f[1]))
         if (k == 'm' || k == 's') { RP.segment(k, p, parseFloat(f[2]), parseFloat(f[3])); return }
-        p = Math.max(p, RP.moveEnd, RP.scrollEnd)
+        // Not in the past, or a late click's halves would both be due at once.
+        p = Math.max(p, RP.lastInput, RP.moveEnd, RP.scrollEnd)
+        var b = parseInt(f[2] || '0'), c = parseInt(f[3] || '1')
+        RP.queue.push({k: k, at: p, b: b, n: c})
+        if (k == 'c') { p += TP.gap; RP.queue.push({k: 'C', at: p, b: b, n: c}) }
         RP.moveEnd = RP.scrollEnd = p
-        RP.queue.push({k: k, at: p, b: parseInt(f[2] || '0'), n: parseInt(f[3] || '1')})
     }
     RP.data = function (d) {
         RP.buffer += $.NSString.alloc.initWithDataEncoding(d, $.NSUTF8StringEncoding).js
@@ -131,7 +140,7 @@ enum PointerStreamScript {
             var wait = busy ? Math.max(0, Math.floor(next - n)) : RP.held ? 250 : 1000
             if ($.poll(fds.mutableBytes, 1, wait) > 0) {
                 var k = $.read(0, buf.mutableBytes, 65536)
-                if (k <= 0) { if (RP.held) TP.b(0); return }
+                if (k <= 0) { RP.letGo(); return }
                 try { RP.data(buf.subdataWithRange($.NSMakeRange(0, k))) } catch (e) { RP.say('! ' + e) }
                 if (!busy) next = RP.now()
             }

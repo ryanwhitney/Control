@@ -1,5 +1,6 @@
 import CoreGraphics
 import Foundation
+import JavaScriptCore
 import Testing
 @testable import Control
 
@@ -124,6 +125,45 @@ struct TrackpadGestureTests {
         _ = gestures.update(touches: [far], at: 0.2)
         let ops = gestures.update(touches: [far.offset(dx: 30)], at: 0.4)
         #expect(!ops.contains(.press))
+    }
+
+    /// Click, look at what it did, touch again to move on: a longer pause
+    /// than a double tap's, however still the finger then sits.
+    @Test func aTouchAfterAPauseDoesNotDragEvenIfItRests() {
+        var gestures = TrackpadGestures()
+        _ = gestures.update(touches: [a], at: 0)
+        _ = gestures.update(touches: [], at: 0.08)
+        _ = gestures.update(touches: [a], at: 0.38)
+        let ops = gestures.update(touches: [a.offset(dx: 30)], at: 0.7)
+        #expect(!ops.contains(.press))
+        let note = gestures.takeTapFollowUp()
+        #expect(note?.dragged == false)
+        #expect(abs((note?.sinceTap ?? 0) - 0.3) < 1e-9)
+        #expect(abs((note?.heldFor ?? 0) - 0.32) < 1e-9)
+        let again = gestures.takeTapFollowUp()
+        #expect(again == nil)
+    }
+
+    @Test func aDragIsNotedWithItsTimings() throws {
+        var gestures = TrackpadGestures()
+        _ = gestures.update(touches: [a], at: 0)
+        _ = gestures.update(touches: [], at: 0.08)
+        _ = gestures.update(touches: [a], at: 0.2)
+        _ = gestures.update(touches: [a.offset(dx: 30)], at: 0.4)
+        let taken = gestures.takeTapFollowUp()
+        let note = try #require(taken)
+        #expect(note.dragged)
+        #expect(abs(note.sinceTap - 0.12) < 1e-9)
+        #expect(abs(note.heldFor - 0.2) < 1e-9)
+    }
+
+    @Test func twoFingersLiftedWithATapRuledOutDoNotRightClick() {
+        var gestures = TrackpadGestures()
+        _ = gestures.update(touches: [a, b], at: 0)
+        gestures.ruleOutTap()
+        #expect(gestures.update(touches: [], at: 0.1).isEmpty)
+        _ = gestures.update(touches: [a, b], at: 1)
+        #expect(gestures.update(touches: [], at: 1.1) == [.click(.right, count: 1)], "the next touch is its own")
     }
 
     @Test func aDragDoesNotStartAfterTheWindow() {
@@ -332,6 +372,269 @@ struct TrackpadGestureTests {
         #expect(gestures.coastVelocity != nil)
         _ = gestures.update(touches: [a], at: 0.1)
         #expect(gestures.coastVelocity == nil)
+    }
+
+    /// Tap, then touch again to move the pointer, a beat later than a double tap.
+    @Test func aTouchABeatAfterATapOnlyPoints() {
+        var gestures = TrackpadGestures()
+        _ = gestures.update(touches: [a], at: 0)
+        _ = gestures.update(touches: [], at: 0.08)
+        _ = gestures.update(touches: [a], at: 0.33)
+        let ops = gestures.update(touches: [a.offset(dx: 30)], at: 0.6)
+        #expect(!ops.contains(.press))
+        if case .move = ops.first {} else { Issue.record("expected a move, got \(ops)") }
+    }
+
+    /// Under the tap slop for longer than the hold, but never at rest.
+    @Test func aFingerSettingOffSlowlyAfterATapOnlyPoints() {
+        var gestures = TrackpadGestures()
+        _ = gestures.update(touches: [a], at: 0)
+        _ = gestures.update(touches: [], at: 0.08)
+        _ = gestures.update(touches: [a], at: 0.2)
+        var ops: [PointerOp] = []
+        for frame in 1...15 {
+            let elapsed = Double(frame) / 60
+            ops += gestures.update(touches: [a.offset(dx: 55 * elapsed)], at: 0.2 + elapsed)
+        }
+        #expect(!ops.isEmpty)
+        #expect(!ops.contains(.press))
+    }
+
+    @Test func aHeldFingerThatRollsALittleStillDrags() {
+        var gestures = TrackpadGestures()
+        _ = gestures.update(touches: [a], at: 0)
+        _ = gestures.update(touches: [], at: 0.08)
+        _ = gestures.update(touches: [a], at: 0.2)
+        _ = gestures.update(touches: [a.offset(dx: 3)], at: 0.24)
+        #expect(gestures.update(touches: [a.offset(dx: 20)], at: 0.4).first == .press)
+    }
+
+    @Test func aSwipesGainDoesNotOutlastAPause() throws {
+        var gestures = TrackpadGestures()
+        _ = gestures.update(touches: [a], at: 0)
+        for step in 1...6 { _ = gestures.update(touches: [a.offset(dx: CGFloat(step) * 25)], at: Double(step) / 60) }
+        let ops = gestures.update(touches: [a.offset(dx: 152)], at: 0.6)
+        guard case .move(let dx, _) = try #require(ops.first) else { return }
+        #expect(dx < 2 * 1.2, "a 2pt correction, at the slow gain")
+    }
+
+    @Test func theSameSwipeTravelsAsFarAtEitherTouchRate() {
+        func distance(rate: Int) -> Double {
+            var gestures = TrackpadGestures()
+            _ = gestures.update(touches: [a], at: 0)
+            var total = 0.0
+            for frame in 1...(rate / 5) {
+                let time = Double(frame) / Double(rate)
+                // Speeding up all the way, to 1200 pt/s.
+                for case .move(let dx, _) in gestures.update(touches: [a.offset(dx: 3000 * time * time)], at: time) {
+                    total += dx
+                }
+            }
+            return total
+        }
+        #expect(abs(distance(rate: 60) / distance(rate: 120) - 1) < 0.05)
+    }
+
+    @Test func fastScrollsTravelFurtherThanSlowOnes() {
+        func gain(speed: CGFloat) -> Double {
+            var gestures = TrackpadGestures()
+            _ = gestures.update(touches: [a, b], at: 0)
+            var total = 0.0
+            for frame in 1...12 {
+                let dy = speed * CGFloat(frame) / 60
+                for case .scroll(_, let sent) in gestures.update(touches: [a.offset(dy: dy), b.offset(dy: dy)], at: Double(frame) / 60) {
+                    total += sent
+                }
+            }
+            return total / (speed * 12 / 60)
+        }
+        let tuning = TrackpadGestures.Tuning()
+        #expect(abs(gain(speed: 150) - tuning.scrollGain) < 0.001)
+        #expect(abs(gain(speed: 500) - tuning.scrollGain) < 0.001)
+        #expect(gain(speed: 1500) > tuning.scrollGain * 1.5)
+        #expect(gain(speed: 9000) <= tuning.maximumScrollGain + 0.001)
+    }
+
+    /// The coast picks up at the speed the last of the scroll was sent at.
+    @Test func aCoastStartsAtTheScrollsSpeed() throws {
+        var gestures = TrackpadGestures()
+        _ = gestures.update(touches: [a, b], at: 0)
+        var last = 0.0
+        for frame in 1...8 {
+            let dy = CGFloat(frame) * 25
+            for case .scroll(_, let sent) in gestures.update(touches: [a.offset(dy: dy), b.offset(dy: dy)], at: Double(frame) / 60) { last = sent }
+        }
+        _ = gestures.update(touches: [], at: 8.0 / 60 + 0.008)
+        let coast = try #require(gestures.coastVelocity)
+        #expect(abs(coast.dy / 60 - last) < 0.5)
+    }
+
+    /// The second finger stays on the glass, still, after the first has gone.
+    @Test func aFlickCoastsWhenTheLastFingerStopsBeforeLifting() {
+        var gestures = TrackpadGestures()
+        let time = flick(&gestures)
+        _ = gestures.update(touches: [a.offset(dy: 120)], at: time + 0.008)
+        _ = gestures.update(touches: [a.offset(dy: 121)], at: time + 0.024)
+        _ = gestures.update(touches: [], at: time + 0.095)
+        #expect(gestures.coastVelocity != nil)
+    }
+
+    @Test func fingersThatStopBeforeLiftingApartDoNotCoast() {
+        var gestures = TrackpadGestures()
+        let time = flick(&gestures)
+        _ = gestures.update(touches: [a.offset(dy: 120)], at: time + 0.2)
+        _ = gestures.update(touches: [], at: time + 0.21)
+        #expect(gestures.coastVelocity == nil)
+    }
+
+    @Test func aTapThatCatchesACoastDoesNotClick() {
+        var gestures = TrackpadGestures()
+        let time = flick(&gestures)
+        _ = gestures.update(touches: [], at: time + 0.01)
+        _ = gestures.update(touches: [a], at: time + 0.1)
+        #expect(gestures.coastVelocity == nil)
+        #expect(gestures.update(touches: [], at: time + 0.18).isEmpty)
+        _ = gestures.update(touches: [a], at: time + 0.4)
+        #expect(gestures.update(touches: [], at: time + 0.48) == [.click(.left, count: 1)])
+    }
+
+    @Test func aTapOnANearlyStoppedCoastClicks() throws {
+        var gestures = TrackpadGestures()
+        var time = flick(&gestures) + 0.01
+        _ = gestures.update(touches: [], at: time)
+        while let velocity = gestures.coastVelocity, hypot(velocity.dx, velocity.dy) >= 100 {
+            time += 1.0 / 60
+            _ = gestures.coast(at: time)
+        }
+        try #require(gestures.coastVelocity != nil)
+        _ = gestures.update(touches: [a], at: time)
+        #expect(gestures.update(touches: [], at: time + 0.08) == [.click(.left, count: 1)])
+    }
+
+    @Test func losingOneFingerToTheSystemIsNotATap() {
+        var gestures = TrackpadGestures()
+        _ = gestures.update(touches: [a, b], at: 0)
+        gestures.ruleOutTap()
+        _ = gestures.update(touches: [a], at: 0.05)
+        #expect(gestures.update(touches: [], at: 0.1).isEmpty)
+    }
+}
+
+/// Fingers off the surface: the second of a scroll counts, one on its own
+/// is left to whatever it touched.
+struct TrackpadTouchAdmissionTests {
+    @Test func aFingerOnTheSurfaceIsActedOn() {
+        var admission = TrackpadTouchAdmission<Int>()
+        admission.began([(1, .surface)], at: 0)
+        #expect(admission.active == [1])
+    }
+
+    @Test(arguments: [TrackpadTouchAdmission<Int>.Place.beside, .away])
+    func aFingerAloneOffTheSurfaceIsLeftAlone(_ place: TrackpadTouchAdmission<Int>.Place) {
+        var admission = TrackpadTouchAdmission<Int>()
+        #expect(!admission.claims(onSurface: false))
+        admission.began([(1, place)], at: 0)
+        #expect(admission.active.isEmpty)
+        let wasActedOn = admission.cancelled([1])
+        #expect(!wasActedOn, "the pager taking it changes nothing here")
+    }
+
+    @Test func aFingerBesideTheSurfaceJoinsOneAlreadyOnItWhenever() {
+        var admission = TrackpadTouchAdmission<Int>()
+        admission.began([(1, .surface)], at: 0)
+        #expect(admission.claims(onSurface: false))
+        admission.began([(2, .beside)], at: 3)
+        #expect(admission.active == [1, 2])
+    }
+
+    @Test func aFingerElsewhereJoinsOnlyIfTheyLandedTogether() {
+        var admission = TrackpadTouchAdmission<Int>()
+        admission.began([(1, .surface)], at: 0)
+        admission.began([(2, .away)], at: 0.08)
+        #expect(admission.active == [1, 2])
+
+        admission.reset()
+        admission.began([(1, .surface)], at: 0)
+        admission.began([(2, .away)], at: 0.6)
+        #expect(admission.active == [1], "a finger resting on the trackpad doesn't take a tap somewhere else")
+    }
+
+    @Test(arguments: [TrackpadTouchAdmission<Int>.Place.beside, .away])
+    func theOneOffTheSurfaceCanLandFirst(_ place: TrackpadTouchAdmission<Int>.Place) {
+        var admission = TrackpadTouchAdmission<Int>()
+        admission.began([(1, place)], at: 0)
+        admission.began([(2, .surface)], at: 0.05)
+        #expect(admission.active == [1, 2])
+    }
+
+    @Test func bothCanLandInTheSameMoment() {
+        var admission = TrackpadTouchAdmission<Int>()
+        admission.began([(1, .beside), (2, .surface)], at: 0)
+        #expect(admission.active == [1, 2])
+    }
+
+    /// The hand holding the phone, not the first finger of a scroll.
+    @Test func aFingerLongOffTheSurfaceDoesNotJoin() {
+        var admission = TrackpadTouchAdmission<Int>()
+        admission.began([(1, .beside)], at: 0)
+        admission.began([(2, .surface)], at: 2)
+        #expect(admission.active == [2])
+        admission.ended([2])
+        admission.began([(3, .surface)], at: 2.1)
+        #expect(admission.active == [3], "nor on a later touch")
+    }
+
+    @Test func aFingerAlreadySwipingPagesIsNotTaken() {
+        var admission = TrackpadTouchAdmission<Int>()
+        admission.began([(1, .away)], at: 0)
+        admission.began([(2, .surface)], at: 0.05, adoptsWaiting: false)
+        #expect(admission.active == [2])
+    }
+
+    @Test func aThirdFingerIsLeftOutForAsLongAsItIsDown() {
+        var admission = TrackpadTouchAdmission<Int>()
+        admission.began([(1, .surface)], at: 0)
+        admission.began([(2, .surface)], at: 0.03)
+        admission.began([(3, .surface)], at: 0.06)
+        #expect(admission.active == [1, 2])
+        #expect(admission.extra == [3])
+        #expect(admission.claims(onSurface: false))
+
+        admission.ended([1])
+        #expect(admission.active == [2], "it doesn't step in for one that lifts")
+        admission.ended([2])
+        #expect(admission.claims(onSurface: false), "nor is it handed to the pager")
+        admission.began([(4, .surface)], at: 1)
+        #expect(admission.active == [4], "a finger can still point while it rests")
+        admission.ended([3, 4])
+        #expect(admission.extra.isEmpty)
+    }
+
+    @Test func aThirdFingerElsewhereIsNotTaken() {
+        var admission = TrackpadTouchAdmission<Int>()
+        admission.began([(1, .surface)], at: 0)
+        admission.began([(2, .surface)], at: 0.03)
+        admission.began([(3, .away)], at: 0.06)
+        #expect(admission.active == [1, 2])
+        #expect(admission.extra.isEmpty)
+    }
+
+    @Test func threeLandingAtOnceLeavesOneOut() {
+        var admission = TrackpadTouchAdmission<Int>()
+        admission.began([(1, .surface), (2, .surface), (3, .surface)], at: 0)
+        #expect(admission.active.count == 2)
+        #expect(admission.extra.count == 1)
+    }
+
+    @Test func liftingAndCancelling() {
+        var admission = TrackpadTouchAdmission<Int>()
+        admission.began([(1, .surface), (2, .beside)], at: 0)
+        admission.ended([2])
+        admission.began([(3, .surface)], at: 0.1)
+        #expect(admission.active == [1, 3])
+        let wasActedOn = admission.cancelled([1])
+        #expect(wasActedOn)
+        #expect(admission.active == [3], "the fingers still down carry on")
     }
 }
 
@@ -969,5 +1272,90 @@ struct PointerStreamScriptTests {
         #expect(PointerStreamScript.line(for: .click(.left, count: 3), at: 1) == "c 1000.0 0 3\n")
         #expect(PointerStreamScript.keepAlive(at: 1) == "k 1000.0\n")
         #expect(PointerStreamScript.echo(7) == "e 7\n")
+    }
+}
+
+/// The Mac's JavaScript, run here against stand-ins for the calls that make
+/// and post events.
+struct PointerJavaScriptTests {
+    private static let standIns = """
+        var log = [], clock = 0, mouse = {x: 100, y: 100}, ObjC = {import: function () {}, bindFunction: function () {}}
+        var $ = {
+            NSEvent: {}, NSFileHandle: {},
+            NSScreen: {screens: {count: 1, objectAtIndex: function () {
+                return {frame: {origin: {x: 0, y: 0}, size: {width: 1000, height: 800}}}
+            }}},
+            NSThread: {sleepForTimeInterval: function (s) { clock += s * 1000 }},
+            CGPointMake: function (x, y) { return {x: x, y: y} },
+            CGEventCreateMouseEvent: function (s, t, p, b) { return {t: t, p: p, b: b, f: {}} },
+            CGEventCreateScrollWheelEvent2: function (s, u, n, y, x) { return {t: 22, x: x, y: y, f: {}} },
+            CGEventSetIntegerValueField: function (e, f, v) { e.f[f] = v },
+            CGEventPost: function (tap, e) { e.at = clock; log.push(e); if (e.p) mouse = e.p },
+            CFRelease: function () {}
+        }
+        Object.defineProperty($.NSEvent, 'mouseLocation', {get: function () { return {x: mouse.x, y: 800 - mouse.y} }})
+        """
+
+    private func makeContext(replaying: Bool = false) throws -> JSContext {
+        let context = try #require(JSContext())
+        context.exceptionHandler = { _, error in Issue.record("\(error?.toString() ?? "unknown error")") }
+        context.evaluateScript(Self.standIns)
+        for statement in PointerScript.setupStatements { context.evaluateScript(statement) }
+        if replaying {
+            context.evaluateScript(PointerStreamScript.replayProgram)
+            context.evaluateScript("""
+                RP.now = function () { return clock }
+                function play(ms) { for (var end = clock + ms; clock < end; clock += 8) RP.tick() }
+                """)
+        }
+        return context
+    }
+
+    private func types(_ context: JSContext) -> [Int]? {
+        context.evaluateScript("log.map(function (e) { return e.t })").toArray() as? [Int]
+    }
+
+    @Test func aClickHoldsTheButtonForAMoment() throws {
+        let context = try makeContext()
+        #expect(context.evaluateScript("TP.c(0,2)").toInt32() == 1)
+        #expect(types(context) == [1, 2])
+        #expect(context.evaluateScript("log[1].at - log[0].at").toInt32() == 20)
+        #expect(context.evaluateScript("log[0].f[1] == 2 && log[1].f[1] == 2").toBool())
+        context.evaluateScript("log = []; TP.c(1,1)")
+        #expect(types(context) == [3, 4])
+    }
+
+    @Test func slowMovementsDeltasAddUp() throws {
+        let context = try makeContext()
+        context.evaluateScript("for (var i = 0; i < 100; i++) TP.m(0.3, -0.3, 0)")
+        #expect(context.evaluateScript("log.reduce(function (s, e) { return s + (e.f[4] || 0) }, 0)").toInt32() == 30)
+        #expect(context.evaluateScript("log.reduce(function (s, e) { return s + (e.f[5] || 0) }, 0)").toInt32() == -30)
+    }
+
+    /// Movement during the click would read as a drag.
+    @Test func aReplayedClickHoldsTheButtonAndMovementWaits() throws {
+        let context = try makeContext(replaying: true)
+        context.evaluateScript("RP.line('m 0 10 0'); RP.line('c 0 0 1'); RP.line('m 8 10 0'); play(200)")
+        let types = try #require(types(context))
+        let down = try #require(types.firstIndex(of: 1))
+        #expect(types[down + 1] == 2)
+        #expect(types.first == 5)
+        #expect(types.last == 5)
+        #expect(context.evaluateScript("log[\(down + 1)].at - log[\(down)].at").toInt32() >= 16)
+        #expect(context.evaluateScript("Math.round(mouse.x)").toInt32() == 120)
+    }
+
+    /// Two late taps, already overdue when they arrive together.
+    @Test func lateReplayedClicksStayApartAndInOrder() throws {
+        let context = try makeContext(replaying: true)
+        context.evaluateScript("RP.line('k 0'); RP.transits.push([0, 0]); clock = 500; RP.line('c 0 0 1'); RP.line('c 150 0 2'); play(300)")
+        #expect(types(context) == [1, 2, 1, 2])
+        #expect(context.evaluateScript("log[1].at - log[0].at >= 16 && log[3].at - log[2].at >= 16").toBool())
+    }
+
+    @Test func losingThePhoneMidClickLetsGo() throws {
+        let context = try makeContext(replaying: true)
+        context.evaluateScript("RP.line('c 0 1 1'); while (!log.length) { RP.tick(); clock += 8 } RP.letGo()")
+        #expect(types(context) == [3, 4])
     }
 }

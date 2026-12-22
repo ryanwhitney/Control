@@ -83,7 +83,7 @@ struct PermissionGuidanceTests {
             "iina": .ownApp,
             "mpv": .ownApp,
         ])
-        #expect(PlatformRegistry.allPlatforms.needingFullControl.map(\.id) == ["keyboard", "trackpad"])
+        #expect(PlatformRegistry.allPlatforms.needingFullControl.map(\.id) == ["trackpad", "keyboard"])
     }
 
     /// A refused pointer event is silent, so Trackpad's status read is the

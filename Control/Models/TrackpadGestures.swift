@@ -26,17 +26,34 @@ struct TrackpadGestures {
         var multiClickInterval: TimeInterval = 0.4
         var multiClickDistance: CGFloat = 40
         /// After a tap, a touch starting this soon, in about the same place,
-        /// can drag.
-        var dragWindow: TimeInterval = 0.35
+        /// can drag: the second half of a double tap. A finger coming back
+        /// to move the pointer takes longer.
+        var dragWindow: TimeInterval = 0.2
+        var dragDistance: CGFloat = 25
         /// It has to rest this long where it landed first. A finger that
         /// lands already moving is going somewhere else after a click, not
         /// picking something up.
         var dragHold: TimeInterval = 0.12
+        /// Movement that counts as resting. Less than the tap slop, or a
+        /// finger setting off slowly would pass for one that waited.
+        var dragHoldSlop: CGFloat = 4
         var minimumPointerGain = 1.1
         var maximumPointerGain = 4.0
         /// Gain added per point-per-second of finger speed.
         var pointerAcceleration = 0.0022
+        /// How long a change of finger speed takes to reach the gain. In
+        /// seconds, not samples, so 60 and 120 Hz touches feel alike and a
+        /// swipe's gain doesn't outlast a pause.
+        var pointerSpeedSmoothing: TimeInterval = 0.033
         var scrollGain = 1.4
+        var maximumScrollGain = 3.0
+        /// Finger speed (points per second) past which scrolling speeds up;
+        /// below it, content keeps an even pace with the fingers.
+        var scrollAccelerationSpeed = 600.0
+        /// Gain added per point-per-second beyond that.
+        var scrollAcceleration = 0.001
+        /// The stretch of movement a scroll's speed is measured over.
+        var velocityWindow: TimeInterval = 0.06
         /// Below this release speed (points per second), a scroll just stops.
         var minimumCoastSpeed = 120.0
         /// A release this long after the last movement is a stop, not a flick.
@@ -47,6 +64,9 @@ struct TrackpadGestures {
         /// Coasting speed kept per millisecond.
         var coastDecayPerMillisecond = 0.997
         var coastStopSpeed = 20.0
+        /// A tap on content coasting faster than this (Mac pixels per second)
+        /// stops it and doesn't click: what it would hit is still moving.
+        var coastCatchSpeed = 150.0
     }
 
     private enum Mode {
@@ -63,7 +83,16 @@ struct TrackpadGestures {
 
     var tuning = Tuning()
 
+    /// How a touch soon after a tap was read, with the two times the drag is
+    /// decided on. For the debug log: these are the numbers to tune it by.
+    struct TapFollowUp: Equatable {
+        var sinceTap: TimeInterval
+        var heldFor: TimeInterval
+        var dragged: Bool
+    }
+
     private(set) var isDragging = false
+    private(set) var tapFollowUp: TapFollowUp?
     /// Speed and direction to coast a scroll at, in Mac pixels per second.
     private(set) var coastVelocity: CGVector?
 
@@ -76,14 +105,21 @@ struct TrackpadGestures {
     private var lastMoveTime: TimeInterval = 0
     private var travel: CGFloat = 0
     private var smoothedSpeed = 0.0
-    private var velocity = CGVector.zero
+    /// The latest movement, back to `velocityWindow` ago.
+    private var recentMoves: [(time: TimeInterval, elapsed: TimeInterval, delta: CGVector)] = []
     private var dragArmed = false
-    /// False once a second finger has joined a moving one: lifting then isn't a tap.
+    private var sinceTap: TimeInterval?
+    /// False when lifting won't be a tap: a second finger joined a moving
+    /// one, the touch caught a coasting scroll, the system took a finger, or
+    /// a third came down.
     private var canTap = true
     /// A second finger joined a pointing one. If it leaves again without
     /// scrolling, the first goes back to pointing.
     private var resumesPointing = false
     private var scrollLiftTime: TimeInterval = 0
+    /// The scroll's speed as its first finger lifted. The other often slows
+    /// or stops on its way off, which says nothing about the flick.
+    private var scrollLiftVelocity = CGVector.zero
 
     private var lastTapTime: TimeInterval?
     private var lastTapLocation = CGPoint.zero
@@ -109,9 +145,14 @@ struct TrackpadGestures {
         if count != touchCount {
             // The centroid jumps when a finger lands or lifts; restart from it,
             // or the jump would read as movement.
+            let landed = count > touchCount
             touchCount = count
             maxTouches = max(maxTouches, count)
             lastCentroid = centroid
+            if landed {
+                recentMoves = []
+                lastMoveTime = time
+            }
             switch mode {
             case .undecided:
                 if count == 1, resumesPointing {
@@ -124,6 +165,7 @@ struct TrackpadGestures {
                 if count == 1 {
                     mode = .scrollEnding
                     scrollLiftTime = time
+                    scrollLiftVelocity = releaseVelocity(at: time)
                 }
             case .scrollEnding:
                 if count >= 2 { mode = .scrolling }
@@ -160,6 +202,17 @@ struct TrackpadGestures {
         return wasDragging ? [.release] : []
     }
 
+    mutating func takeTapFollowUp() -> TapFollowUp? {
+        defer { tapFollowUp = nil }
+        return tapFollowUp
+    }
+
+    /// Lifting won't click: the system took a finger and left the rest, or
+    /// more fingers are down than the gestures use.
+    mutating func ruleOutTap() {
+        canTap = false
+    }
+
     /// The next stretch of a coasting scroll, if one is running.
     mutating func coast(at time: TimeInterval) -> [PointerOp] {
         guard var velocity = coastVelocity else { return [] }
@@ -185,13 +238,14 @@ struct TrackpadGestures {
         lastMoveTime = time
         travel = 0
         smoothedSpeed = 0
-        velocity = .zero
+        recentMoves = []
+        canTap = coastVelocity.map { hypot($0.dx, $0.dy) < tuning.coastCatchSpeed } ?? true
         coastVelocity = nil
-        canTap = true
         resumesPointing = false
+        sinceTap = count == 1 ? lastTapTime.map { time - $0 }.flatMap { $0 <= 1 ? $0 : nil } : nil
         dragArmed = count == 1
             && lastTapTime.map { time - $0 <= tuning.dragWindow } == true
-            && hypot(centroid.x - lastTapLocation.x, centroid.y - lastTapLocation.y) <= tuning.multiClickDistance
+            && hypot(centroid.x - lastTapLocation.x, centroid.y - lastTapLocation.y) <= tuning.dragDistance
     }
 
     private mutating func move(to centroid: CGPoint, at time: TimeInterval) -> [PointerOp] {
@@ -201,11 +255,9 @@ struct TrackpadGestures {
         lastMoveTime = time
         travel = max(travel, hypot(centroid.x - startCentroid.x, centroid.y - startCentroid.y))
         let speed = hypot(delta.dx, delta.dy) / elapsed
-        smoothedSpeed = smoothedSpeed * 0.6 + speed * 0.4
-        velocity = CGVector(
-            dx: velocity.dx * 0.5 + delta.dx / elapsed * 0.5,
-            dy: velocity.dy * 0.5 + delta.dy / elapsed * 0.5
-        )
+        smoothedSpeed = speed + (smoothedSpeed - speed) * exp(-elapsed / tuning.pointerSpeedSmoothing)
+        recentMoves.removeAll { time - $0.time >= tuning.velocityWindow }
+        recentMoves.append((time, elapsed, delta))
 
         switch mode {
         case .ignoring, .scrollEnding:
@@ -215,6 +267,7 @@ struct TrackpadGestures {
         case .pointing:
             return [pointerMove(delta)]
         case .undecided:
+            if time - startTime < tuning.dragHold, travel > tuning.dragHoldSlop { dragArmed = false }
             let slop = time - startTime > tuning.tapMaxDuration ? tuning.restingSlop : tuning.tapSlop
             guard travel > slop else { return [] }
             // Everything since touch-down at once, so nothing is lost to the slop.
@@ -228,7 +281,11 @@ struct TrackpadGestures {
                 return []
             }
             mode = .pointing
-            if dragArmed, time - startTime >= tuning.dragHold {
+            let drags = dragArmed && time - startTime >= tuning.dragHold
+            if let sinceTap, canTap {
+                tapFollowUp = TapFollowUp(sinceTap: sinceTap, heldFor: time - startTime, dragged: drags)
+            }
+            if drags {
                 isDragging = true
                 return [.press, pointerMove(sinceStart)]
             }
@@ -247,10 +304,16 @@ struct TrackpadGestures {
         switch mode {
         case .scrolling, .scrollEnding:
             lastTapTime = nil
-            let liftedTogether = mode == .scrolling || time - scrollLiftTime <= tuning.liftStagger
+            let velocity: CGVector
+            if mode == .scrolling {
+                velocity = releaseVelocity(at: time)
+            } else {
+                velocity = time - scrollLiftTime <= tuning.liftStagger ? scrollLiftVelocity : .zero
+            }
             let speed = hypot(velocity.dx, velocity.dy)
-            if liftedTogether, time - lastMoveTime <= tuning.coastStaleness, speed >= tuning.minimumCoastSpeed {
-                coastVelocity = CGVector(dx: velocity.dx * tuning.scrollGain, dy: velocity.dy * tuning.scrollGain)
+            if speed >= tuning.minimumCoastSpeed {
+                let gain = scrollGain(atSpeed: speed)
+                coastVelocity = CGVector(dx: velocity.dx * gain, dy: velocity.dy * gain)
                 lastCoastTime = time
             }
             return []
@@ -284,7 +347,28 @@ struct TrackpadGestures {
     }
 
     private func scroll(_ delta: CGVector) -> PointerOp {
-        .scroll(dx: delta.dx * tuning.scrollGain, dy: delta.dy * tuning.scrollGain)
+        let velocity = recentVelocity
+        let gain = scrollGain(atSpeed: hypot(velocity.dx, velocity.dy))
+        return .scroll(dx: delta.dx * gain, dy: delta.dy * gain)
+    }
+
+    private func scrollGain(atSpeed speed: Double) -> Double {
+        let beyond = max(speed - tuning.scrollAccelerationSpeed, 0)
+        return min(tuning.scrollGain + beyond * tuning.scrollAcceleration, tuning.maximumScrollGain)
+    }
+
+    private var recentVelocity: CGVector {
+        let elapsed = recentMoves.reduce(0) { $0 + $1.elapsed }
+        guard elapsed > 0 else { return .zero }
+        return CGVector(
+            dx: recentMoves.reduce(0) { $0 + $1.delta.dx } / elapsed,
+            dy: recentMoves.reduce(0) { $0 + $1.delta.dy } / elapsed
+        )
+    }
+
+    /// Zero if the fingers had already stopped.
+    private func releaseVelocity(at time: TimeInterval) -> CGVector {
+        time - lastMoveTime <= tuning.coastStaleness ? recentVelocity : .zero
     }
 
     private static func centroid(of points: [CGPoint]) -> CGPoint {
