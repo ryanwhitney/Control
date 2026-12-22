@@ -176,7 +176,11 @@ struct ControlView: View, SSHConnectedView {
                         titleFocus: $focusedPlatformId,
                         macOSVersion: connectionManager.macOSVersion,
                         onStopUsing: { stopUsing($0) },
-                        layout: layout.inPage(at: page.frame(in: .named(Self.space)).minY)
+                        // Only with a fold: reading the frame re-runs the
+                        // page on every frame of a swipe.
+                        layout: layout.fold == nil
+                            ? layout
+                            : layout.inPage(at: page.frame(in: .named(Self.space)).minY)
                     )
                 }
                 .environmentObject(appController)

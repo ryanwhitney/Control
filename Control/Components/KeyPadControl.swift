@@ -7,8 +7,8 @@ struct KeyPadControl: View {
     /// Landscape: the utility strip pivots to a column beside the pad, which
     /// keeps its directionally-meaningful shape.
     let isCompact: Bool
-    /// Grows the portrait cap where there's room for iPad-sized controls.
-    /// Unused in landscape, which sizes caps to the granted height instead.
+    /// Grows the portrait cap and the glyphs where there's room for
+    /// iPad-sized controls. Landscape sizes its caps to the granted height.
     var sizeScale: CGFloat = 1
     /// False when paged away or under a sheet, which lowers the soft keyboard:
     /// its typing would otherwise reach the Mac from a page that isn't showing.

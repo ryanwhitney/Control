@@ -251,18 +251,14 @@ struct PlatformControl: View {
                     )
                 }
             }
-            // Landscape: the controls take the remaining height, the key pad
-            // top-aligned under the readout and transport rows centred. Past
-            // a fold there's no readout above, so the pad centres too.
-            .frame(
-                maxHeight: isLandscape ? .infinity : nil,
-                alignment: isKeyPad && isLandscape && layout.fold == nil ? .top : .center
-            )
+            // Landscape: the controls take the remaining height.
+            .frame(maxHeight: isLandscape ? .infinity : nil)
             // Keeps the controls clear of the dots, which overlay the pager's
             // bottom edge 14pt below its slot (see ControlView).
             .padding(.bottom, isLandscape ? 40 : 40 * controlScale)
         }
-        .padding(.top, isLandscape ? 4 : 0)
+        // Not with a fold, whose frame is in the page's space.
+        .padding(.top, isLandscape && layout.fold == nil ? 4 : 0)
         .onAppear {
             Task {
                 guard controller.hasCompletedInitialUpdate else { return }
