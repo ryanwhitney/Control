@@ -628,57 +628,95 @@ struct TrackpadGestureTests {
         #expect(frames < 1000, "the coast must end")
     }
 
-    /// Figures from AppKit's own momentum calculator on macOS 27.3.
-    @Test(arguments: [
-        (250.0, 24.80, 0.397), (1000.0, 157.49, 0.630), (4000.0, 1000.0, 1.0), (8000.0, 2519.84, 1.260),
-    ])
-    func aGlideGoesAsFarAndAsLongAsTheMacs(speed: Double, distance: Double, duration: Double) {
-        let glide = ScrollGlide(velocity: CGVector(dx: 0, dy: -speed))
-        #expect(abs(glide.distance.dy + distance) < 0.01)
-        #expect(glide.travelled(after: duration + 0.001) == glide.distance)
-        #expect(abs(glide.travelled(after: duration - 0.01).dy) < abs(glide.distance.dy))
-        #expect(glide.velocity(after: 0) == glide.velocity)
-        #expect(glide.velocity(after: duration + 0.001) == .zero)
-    }
-
-    @Test func aGlideFollowsTheMacsCurve() {
-        let glide = ScrollGlide(velocity: CGVector(dx: 0, dy: 4000))
-        for (elapsed, reached) in [(0.05, 185.5), (0.1, 343.9), (0.2, 590.4), (0.4, 870.4), (0.8, 998.4)] {
-            #expect(abs(glide.travelled(after: elapsed).dy - reached) < 0.05)
+    private func run(_ glide: inout ScrollGlide, every interval: Double) -> (distance: Double, duration: Double) {
+        var distance = 0.0, time = 0.0
+        while !glide.isOver, time < 10 {
+            time += interval
+            distance += glide.advance(to: time).dy
         }
+        return (distance, time)
     }
 
-    @Test func aDiagonalGlideRunsEachDirectionByItself() {
-        let glide = ScrollGlide(velocity: CGVector(dx: 1000, dy: 3000))
-        #expect(abs(glide.distance.dx - 157.5) < 0.05)
-        #expect(abs(glide.distance.dy - 681.4) < 0.05)
+    /// Flicks recorded from a Mac's trackpad on macOS 27.3: the fingers'
+    /// speed at the lift, then how far and how long the glide ran.
+    @Test(arguments: [(933.0, 477.0, 0.58), (3508.0, 2212.0, 0.92), (5746.0, 3205.0, 1.02)])
+    func aGlideGoesAboutAsFarAsARealTrackpads(lift: Double, distance: Double, duration: Double) {
+        var glide = ScrollGlide(liftVelocity: CGVector(dx: 0, dy: lift))
+        let ran = run(&glide, every: 1.0 / 120)
+        #expect(abs(ran.distance - distance) < distance * 0.2)
+        #expect(abs(ran.duration - duration) < 0.12)
+    }
+
+    /// A share of its speed each second: about 2.0 when fast, 4.9 when slow.
+    @Test func aGlideSlowsFasterOnceItIsSlow() {
+        func slowing(from lift: Double, at elapsed: Double) -> Double {
+            var glide = ScrollGlide(liftVelocity: CGVector(dx: 0, dy: lift))
+            _ = glide.advance(to: elapsed)
+            let before = glide.velocity.dy
+            _ = glide.advance(to: elapsed + 0.05)
+            return log(before / glide.velocity.dy) / 0.05
+        }
+        #expect(abs(slowing(from: 30000, at: 0.2) - 2.0) < 0.1)
+        #expect(abs(slowing(from: 800, at: 0.2) - 4.9) < 0.1)
+    }
+
+    /// A gentle flick's content leaves faster than the fingers were going.
+    @Test func aGentleFlickTakesOff() {
+        var glide = ScrollGlide(liftVelocity: CGVector(dx: 0, dy: 900))
+        #expect(glide.velocity.dy > 900 * 1.3)
+        _ = glide.advance(to: 10.0 / 120)
+        #expect(glide.velocity.dy > 900 * 1.6)
+    }
+
+    @Test func aGlideKeepsItsDirection() {
+        var glide = ScrollGlide(liftVelocity: CGVector(dx: -300, dy: 400))
+        let step = glide.advance(to: 0.2)
+        #expect(abs(step.dx / step.dy + 0.75) < 0.0001)
+        #expect(step.dy > 0)
+    }
+
+    @Test func aGlideGoesTheSameWayAtAnyFrameRate() {
+        var smooth = ScrollGlide(liftVelocity: CGVector(dx: 0, dy: 3000))
+        var coarse = ScrollGlide(liftVelocity: CGVector(dx: 0, dy: 3000))
+        let fine = run(&smooth, every: 1.0 / 120)
+        let rough = run(&coarse, every: 1.0 / 30)
+        #expect(abs(fine.distance - rough.distance) < 1)
     }
 
     @Test func aCoastCoversTheGlidesWholeDistance() throws {
         var gestures = TrackpadGestures()
         var time = flick(&gestures) + 0.008
         _ = gestures.update(touches: [], at: time)
-        let glide = ScrollGlide(velocity: try #require(gestures.coastVelocity))
+        let lift = time
         var coasted = 0.0
+        var steps: [Double] = []
         while gestures.coastVelocity != nil, time < 10 {
             time += 1.0 / 120
-            for case .scroll(_, let dy, _) in gestures.coast(at: time) { coasted += dy }
+            for case .scroll(_, let dy, _) in gestures.coast(at: time) where dy != 0 {
+                coasted += dy
+                steps.append(dy)
+            }
         }
-        #expect(abs(coasted - glide.distance.dy) < 0.5)
+        #expect(coasted > 100)
+        #expect(time - lift > 0.3)
+        // Stops short, as the trackpad's does, not by creeping to nothing.
+        #expect(try #require(steps.last) > 1)
     }
 
-    /// A frame that comes late makes up the ground: the glide ends where
-    /// and when it would have.
+    /// A frame that comes late makes up the ground.
     @Test func aCoastKeepsToItsCurveAcrossAStall() throws {
-        var gestures = TrackpadGestures()
-        let lift = flick(&gestures) + 0.008
-        _ = gestures.update(touches: [], at: lift)
-        let glide = ScrollGlide(velocity: try #require(gestures.coastVelocity))
-        var coasted = 0.0
-        for elapsed in [0.01, 0.02, 0.3] {
-            for case .scroll(_, let dy, _) in gestures.coast(at: lift + elapsed) { coasted += dy }
+        func coasted(at times: [Double]) -> Double {
+            var gestures = TrackpadGestures()
+            let lift = flick(&gestures) + 0.008
+            _ = gestures.update(touches: [], at: lift)
+            var total = 0.0
+            for elapsed in times {
+                for case .scroll(_, let dy, _) in gestures.coast(at: lift + elapsed) { total += dy }
+            }
+            return total
         }
-        #expect(abs(coasted - glide.travelled(after: 0.3).dy) < 0.001)
+        let steady = coasted(at: stride(from: 0.01, through: 0.3, by: 0.01).map { $0 })
+        #expect(abs(coasted(at: [0.01, 0.02, 0.3]) - steady) < 0.5)
     }
 
     @Test func aStoppedScrollDoesNotCoast() {
@@ -780,8 +818,8 @@ struct TrackpadGestureTests {
         #expect(gain(speed: 9000) <= tuning.maximumScrollGain + 0.001)
     }
 
-    /// The coast picks up at the speed the last of the scroll was sent at.
-    @Test func aCoastStartsAtTheScrollsSpeed() throws {
+    /// As a trackpad's does: faster than the last of the scroll was sent at.
+    @Test func aCoastTakesOffFromTheScrollsSpeed() throws {
         var gestures = TrackpadGestures()
         _ = gestures.update(touches: [a, b], at: 0)
         var last = 0.0
@@ -791,7 +829,9 @@ struct TrackpadGestureTests {
         }
         _ = gestures.update(touches: [], at: 8.0 / 60 + 0.008)
         let coast = try #require(gestures.coastVelocity)
-        #expect(abs(coast.dy / 60 - last) < 0.5)
+        let scrolling = last * 60
+        #expect(coast.dy > scrolling * 1.2)
+        #expect(coast.dy < scrolling * 1.7)
     }
 
     /// The second finger stays on the glass, still, after the first has gone.
@@ -827,7 +867,7 @@ struct TrackpadGestureTests {
         var gestures = TrackpadGestures()
         var time = flick(&gestures) + 0.01
         _ = gestures.update(touches: [], at: time)
-        while let velocity = gestures.coastVelocity, hypot(velocity.dx, velocity.dy) >= 100 {
+        while let velocity = gestures.coastVelocity, hypot(velocity.dx, velocity.dy) >= 250 {
             time += 1.0 / 60
             _ = gestures.coast(at: time)
         }

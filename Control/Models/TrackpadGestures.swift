@@ -67,7 +67,7 @@ struct TrackpadGestures {
         var liftStagger: TimeInterval = 0.1
         /// A tap on content coasting faster than this (Mac pixels per second)
         /// stops it and doesn't click: what it would hit is still moving.
-        var coastCatchSpeed = 150.0
+        var coastCatchSpeed = 300.0
         /// How much further each finger of two must go apart, together or
         /// around than the pair travels as one, to zoom or rotate instead
         /// of scroll. A scroll's fingers never keep perfect step, and a
@@ -149,10 +149,8 @@ struct TrackpadGestures {
     private var lastTapTime: TimeInterval?
     private var lastTapLocation = CGPoint.zero
     private var clickCount = 0
-    private var glide = ScrollGlide(velocity: .zero)
+    private var glide = ScrollGlide(liftVelocity: .zero)
     private var coastStartTime: TimeInterval = 0
-    /// How far the coast has been sent of the way the glide goes.
-    private var coasted = CGVector.zero
     /// The Mac has been told the coast began, so it has to be told it ended.
     private var coastHasBegun = false
 
@@ -283,23 +281,18 @@ struct TrackpadGestures {
     /// The next stretch of a coasting scroll, if one is running.
     mutating func coast(at time: TimeInterval) -> [PointerOp] {
         guard coastVelocity != nil else { return [] }
-        let elapsed = max(time - coastStartTime, 0)
-        let reached = glide.travelled(after: elapsed)
-        let step = CGVector(dx: reached.dx - coasted.dx, dy: reached.dy - coasted.dy)
+        let step = glide.advance(to: time - coastStartTime)
         var ops: [PointerOp] = []
         if step != .zero {
             ops.append(.scroll(dx: step.dx, dy: step.dy, phase: coastHasBegun ? .coasting : .coastBegan))
-            coasted = reached
             coastHasBegun = true
         }
-        // Less than a pixel can show is left.
-        let left = CGVector(dx: glide.distance.dx - reached.dx, dy: glide.distance.dy - reached.dy)
-        if abs(left.dx) < 0.5, abs(left.dy) < 0.5 {
+        if glide.isOver {
             coastVelocity = nil
             coastHasBegun = false
             ops.append(.scroll(dx: 0, dy: 0, phase: .coastEnded))
         } else {
-            coastVelocity = glide.velocity(after: elapsed)
+            coastVelocity = glide.velocity
         }
         return ops
     }
@@ -463,11 +456,10 @@ struct TrackpadGestures {
             let speed = hypot(velocity.dx, velocity.dy)
             if speed >= tuning.minimumCoastSpeed {
                 let gain = scrollGain(atSpeed: speed)
-                glide = ScrollGlide(velocity: CGVector(dx: velocity.dx * gain, dy: velocity.dy * gain))
+                glide = ScrollGlide(liftVelocity: CGVector(dx: velocity.dx * gain, dy: velocity.dy * gain))
                 coastVelocity = glide.velocity
                 coastHasBegun = false
                 coastStartTime = time
-                coasted = .zero
                 return [.scroll(dx: 0, dy: 0, phase: .ended)]
             }
             // AppKit's scroll views glide by themselves once the fingers
@@ -557,38 +549,80 @@ struct TrackpadGestures {
     }
 }
 
-/// How a scroll glides to a stop after a flick: the curve macOS gives its
-/// own scroll views. Read out of AppKit's momentum calculator on macOS 27.3,
-/// which this matched to one part in a billion from 10 to 17,000 points per
-/// second. Each direction runs by itself, so a diagonal glide bends towards
-/// the faster one, as the Mac's does.
-struct ScrollGlide: Equatable {
-    /// At the lift, in Mac pixels per second.
-    let velocity: CGVector
+/// A scroll's glide after a flick, as a Mac's trackpad sends it to the apps
+/// that follow its events (browsers, mostly; AppKit's scroll views run a
+/// glide of their own from the fingers' last steps).
+///
+/// Fitted to 24 flicks recorded from a Mac's trackpad on macOS 27.3. From the
+/// lift speed alone it gave their distances to a median of 11%, the worst
+/// 30% out: the trackpad's own reading of that speed isn't ours to see.
+///
+///  * It slows by a share of its speed each second: about 2.0 above 4,900
+///    pixels per second and 4.9 below, changing over sharply.
+///  * It takes off: a twelfth of a second in, a gentle flick is going about
+///    twice as fast as the fingers were, a hard one slower than they were.
+///  * It stops short, still moving a pixel or two a frame.
+struct ScrollGlide {
+    private let direction: CGVector
+    /// Along `direction`, in Mac pixels per second, on the slowing curve.
+    private var speed: Double
+    /// How far off that curve the first step is. Gone by `settling`.
+    private let surplus: Double
+    private var elapsed: TimeInterval = 0
 
-    var distance: CGVector { travelled(after: .infinity) }
+    private static let settling: TimeInterval = 10.0 / 120
+    private static let stopSpeed = 150.0
+    private static let step: TimeInterval = 1.0 / 480
 
-    func travelled(after elapsed: TimeInterval) -> CGVector {
-        CGVector(dx: Self.travelled(at: velocity.dx, after: elapsed), dy: Self.travelled(at: velocity.dy, after: elapsed))
+    init(liftVelocity: CGVector) {
+        let lift = hypot(liftVelocity.dx, liftVelocity.dy)
+        guard lift > 0 else {
+            direction = .zero
+            speed = 0
+            surplus = 0
+            return
+        }
+        direction = CGVector(dx: liftVelocity.dx / lift, dy: liftVelocity.dy / lift)
+        let first = 1.67 * lift * pow(1 + pow(lift / 26262, 2), -0.145)
+        let settled = 1.95 * lift * pow(1 + pow(lift / 3325, 2), -0.25)
+        // The curve is measured from where it settles, so run it back to the lift.
+        var start = settled
+        for _ in 0..<Int((Self.settling / Self.step).rounded()) {
+            start *= exp(Self.slowing(at: start) * Self.step)
+        }
+        speed = start
+        surplus = first - start
     }
 
-    func velocity(after elapsed: TimeInterval) -> CGVector {
-        CGVector(
-            dx: velocity.dx * pow(Self.remaining(at: velocity.dx, after: elapsed), 3),
-            dy: velocity.dy * pow(Self.remaining(at: velocity.dy, after: elapsed), 3)
-        )
+    var isOver: Bool { speed < Self.stopSpeed }
+
+    var velocity: CGVector {
+        let sent = speed + surplus * pow(Self.unsettled(at: elapsed), 2)
+        return CGVector(dx: direction.dx * sent, dy: direction.dy * sent)
     }
 
-    /// 4,000 pixels per second takes a second to stop.
-    private static func duration(at speed: Double) -> TimeInterval { cbrt(abs(speed) / 4000) }
-
-    /// The share of the glide's time still to run.
-    private static func remaining(at speed: Double, after elapsed: TimeInterval) -> Double {
-        let duration = duration(at: speed)
-        return duration > 0 ? max(1 - elapsed / duration, 0) : 0
+    /// How far the glide goes between where it had got to and `time`, in
+    /// seconds since the lift.
+    mutating func advance(to time: TimeInterval) -> CGVector {
+        guard time > elapsed, !isOver else { return .zero }
+        var distance = surplus * Self.settling / 3 * (pow(Self.unsettled(at: elapsed), 3) - pow(Self.unsettled(at: time), 3))
+        while elapsed < time, !isOver {
+            let interval = min(Self.step, time - elapsed)
+            let rate = Self.slowing(at: speed)
+            let kept = exp(-rate * interval)
+            distance += speed * (1 - kept) / rate
+            speed *= kept
+            elapsed += interval
+        }
+        return CGVector(dx: direction.dx * distance, dy: direction.dy * distance)
     }
 
-    private static func travelled(at speed: Double, after elapsed: TimeInterval) -> Double {
-        speed * duration(at: speed) / 4 * (1 - pow(remaining(at: speed, after: elapsed), 4))
+    /// The share of its speed the glide loses each second.
+    private static func slowing(at speed: Double) -> Double {
+        1.99 + 2.91 / (1 + pow(speed / 4867, 5))
+    }
+
+    private static func unsettled(at time: TimeInterval) -> Double {
+        max(1 - time / settling, 0)
     }
 }
