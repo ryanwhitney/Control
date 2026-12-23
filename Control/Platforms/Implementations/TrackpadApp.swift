@@ -67,7 +67,6 @@ enum ScrollPhase: Equatable {
     case coasting
     case coastEnded
 
-    var opens: Bool { self == .began || self == .coastBegan }
     var closes: Bool { self == .ended || self == .coastEnded }
     var isCoast: Bool { self == .coastBegan || self == .coasting || self == .coastEnded }
 }
@@ -132,7 +131,6 @@ struct OpenGestures: Equatable {
 
     mutating func open(_ kind: Kind) { kinds.insert(kind) }
     mutating func close(_ kind: Kind) { kinds.remove(kind) }
-    mutating func closeAll() { kinds.removeAll() }
 
     /// Follows an op as the gestures made it.
     mutating func note(_ op: PointerOp) {
@@ -192,8 +190,7 @@ extension PointerOp {
 ///    still the one we saw then; any other reading means the Mac's own mouse
 ///    moved it, and that wins.
 ///  * One statement per line, each well under the PTY's ~1024-byte canonical
-///    line limit, and no `"` or `\`, so the same source also fits the
-///    protocol's fallback, which carries it inside an AppleScript literal.
+///    line limit.
 ///
 /// And on macOS 27.3:
 ///

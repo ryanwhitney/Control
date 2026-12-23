@@ -20,7 +20,7 @@ class PlatformRegistry: ObservableObject {
 //        ChromeApp()
     ]
     
-    init(platforms: [any AppPlatform]? = nil, macOSVersion: MacOSVersion? = nil) {
+    init(platforms: [any AppPlatform]? = nil) {
         let finalPlatforms = platforms ?? Self.allPlatforms
         self.platforms = finalPlatforms
         
@@ -28,7 +28,7 @@ class PlatformRegistry: ObservableObject {
         let savedExperimentalPlatforms = UserDefaults.standard.array(forKey: "EnabledExperimentalPlatforms") as? [String]
         
         self.enabledPlatforms = savedPlatforms.map(Set.init)
-            ?? finalPlatforms.filter { !$0.experimental }.defaultSelection(on: macOSVersion)
+            ?? finalPlatforms.filter { !$0.experimental }.defaultSelection(on: nil)
         self.enabledExperimentalPlatforms = Set(savedExperimentalPlatforms ?? [])
     }
     

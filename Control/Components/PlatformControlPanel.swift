@@ -263,7 +263,6 @@ struct PlatformControl: View {
                     )
                 case .trackpad:
                     TrackpadControl(
-                        platform: platform,
                         isCompact: isLandscape,
                         sizeScale: controlScale,
                         isVisible: selectedIndex == pageIndex && permissionHelpKind == nil && !showingCompatibilityInfo
@@ -332,8 +331,17 @@ struct PlatformControl: View {
             && connectionManager.activeConnectionMethod == .compatibility
     }
 
+    /// How far the note's tap target reaches past its one line: into the gaps
+    /// above and below it, and no further.
+    private var compatibilityNoteReach: (above: CGFloat, below: CGFloat) {
+        let most: CGFloat = 13
+        let below = state.permissionKind == nil ? readoutBottomPadding : Self.permissionButtonGap / 2
+        return (min(most, titleBottomPadding), min(most, below))
+    }
+
     private var compatibilityNote: some View {
-        Button {
+        let reach = compatibilityNoteReach
+        return Button {
             showingCompatibilityInfo = true
         } label: {
             HStack(spacing: 4) {
@@ -345,8 +353,14 @@ struct PlatformControl: View {
             }
             .font(isLarge ? .title2 : .callout)
             .frame(maxWidth: .infinity)
+            .padding(.top, reach.above)
+            .padding(.bottom, reach.below)
+            .contentShape(.rect)
         }
         .buttonStyle(.plain)
+        // The line keeps its place in the layout; only what's tappable grows.
+        .padding(.top, -reach.above)
+        .padding(.bottom, -reach.below)
         .accessibilityHint("Explains why the pointer moves less smoothly")
         .transition(.opacity)
     }

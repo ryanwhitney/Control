@@ -104,7 +104,7 @@ struct TrackpadGestureTests {
     }
 
     /// Click, then straight off to somewhere else: the finger lands already
-    /// moving. That used to pick up whatever was under the pointer.
+    /// moving. It mustn't pick up whatever is under the pointer.
     @Test func aFingerThatLandsMovingAfterATapOnlyPoints() {
         var gestures = TrackpadGestures()
         _ = gestures.update(touches: [a], at: 0)
@@ -244,7 +244,7 @@ struct TrackpadGestureTests {
     }
 
     /// The first finger of a scroll is often already moving when the second
-    /// lands. Before this, the pair went on moving the pointer.
+    /// lands. The pair scrolls from there; it mustn't go on moving the pointer.
     @Test func aSecondFingerJoiningAMovingOneScrolls() throws {
         var gestures = TrackpadGestures()
         _ = gestures.update(touches: [a], at: 0)
@@ -297,7 +297,7 @@ struct TrackpadGestureTests {
     }
 
     /// One finger of a scroll leaves the glass for a moment, or the screen
-    /// loses it. Before this, nothing scrolled until both had lifted.
+    /// loses it. The scroll goes on when it's back, without both lifting.
     @Test func aScrollResumesWhenTheLiftedFingerReturns() {
         var gestures = TrackpadGestures()
         _ = gestures.update(touches: [a, b], at: 0)
@@ -1041,8 +1041,6 @@ struct PointerScriptTests {
     @Test func setupStaysWithinTheTransportsLimits() {
         for statement in PointerScript.setupStatements {
             #expect(statement.utf8.count < 900, "the PTY truncates lines near 1024 bytes")
-            #expect(!statement.contains("\""), "the run script fallback carries it in an AppleScript literal")
-            #expect(!statement.contains("\\"))
             #expect(!statement.contains("\n"))
             let isASCII = statement.unicodeScalars.allSatisfy { $0.isASCII }
             #expect(isASCII)
@@ -1647,7 +1645,7 @@ struct StreamingPointerTests {
     }
 
     /// The connection drops mid-drag and the finger lifts with no stream to
-    /// hear it. Before this, the next stream was told the button was down.
+    /// hear it. The next stream must not be told the button is down.
     @Test func aReleaseSentAnotherWayIsNotForgotten() async throws {
         let opener = Opener()
         let pointer = StreamingPointer(now: { 5 })

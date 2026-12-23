@@ -71,6 +71,9 @@ class LegacySSHClient: SSHClientProtocol {
     /// status refresh doesn't queue behind itself — unlike the streaming transport.
     var serializesAppCommands: Bool { false }
 
+    /// Likewise a fresh JavaScript interpreter for every call.
+    var keepsJavaScriptState: Bool { false }
+
     /// The streaming transport reuses channels keyed by `channelKey`; the legacy
     /// transport ignores it (fresh channel per command) via the shared
     /// `EphemeralCommandChannel`.

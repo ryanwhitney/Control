@@ -144,8 +144,8 @@ class SSHClient: SSHClientProtocol, @unchecked Sendable {
 
     var keepsJavaScriptState: Bool { true }
 
-    /// Replaces the pointer's REPL channel while it's in use, so the session
-    /// count stays where it was.
+    /// One more session beside the pointer's REPL channel, which stays open
+    /// for the reads the trackpad page makes through it.
     func openPointerStream(
         command: String,
         onLine: @escaping @Sendable (String) -> Void,

@@ -68,15 +68,6 @@ extension SSHClientProtocol {
     /// channel. Transports that open a channel per command override this.
     var serializesAppCommands: Bool { true }
 
-    /// One fresh interpreter per call, through AppleScript's `run script`, for
-    /// transports without a JavaScript channel. The script must not contain
-    /// `"` or `\`, which would end or escape the literal it travels in.
-    func executeJavaScript(_ script: String, description: String?, completion: @escaping (Result<String, Error>) -> Void) {
-        executeCommandOnDedicatedChannel("pointer", "run script \"\(script)\" in \"JavaScript\"", description: description, completion: completion)
-    }
-
-    var keepsJavaScriptState: Bool { false }
-
     /// Compatibility opens a fresh channel per command by design, so it has no
     /// stream to offer.
     func openPointerStream(

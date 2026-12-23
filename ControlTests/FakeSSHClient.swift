@@ -88,6 +88,13 @@ final class FakeSSHClient: SSHClientProtocol {
         completion(responder(channelKey, command))
     }
 
+    /// A fresh interpreter per call, recorded on the pointer channel.
+    func executeJavaScript(_ script: String, description: String?, completion: @escaping (Result<String, Error>) -> Void) {
+        executeCommandOnDedicatedChannel("pointer", script, description: description, completion: completion)
+    }
+
+    var keepsJavaScriptState: Bool { false }
+
     // MARK: - Convenience for assertions
 
     /// Commands recorded for a given channel, in order.

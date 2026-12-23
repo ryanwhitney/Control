@@ -4,7 +4,6 @@ import UIKit
 /// The trackpad page's surface: one rounded rectangle in the key pad's
 /// footprint, so the page keeps its shape when swiping between the two.
 struct TrackpadControl: View {
-    let platform: any AppPlatform
     /// Landscape: sized from the granted space, as the key pad is.
     let isCompact: Bool
     var sizeScale: CGFloat = 1
@@ -93,11 +92,14 @@ struct TrackpadControl: View {
             .accessibilityElement()
             .accessibilityLabel("Trackpad")
             .accessibilityHint("Moves the pointer on your Mac. Drag to move, tap to click.")
-            // VoiceOver passes touches straight through, so the surface works
-            // as it does without it; the actions cover clicking without looking.
-            .accessibilityAddTraits(.allowsDirectInteraction)
+            // Touches pass straight through only once VoiceOver has activated
+            // it, so finding one's way around the screen can't move the Mac's
+            // pointer or click. The actions cover clicking without looking.
+            .accessibilityDirectTouch(options: .requiresActivation)
             .accessibilityAction(named: "Click") { send([.click(.left, count: 1)], at: CACurrentMediaTime()) }
-            .accessibilityAction(named: "Double Click") { send([.click(.left, count: 2)], at: CACurrentMediaTime()) }
+            .accessibilityAction(named: "Double Click") {
+                send([.click(.left, count: 1), .click(.left, count: 2)], at: CACurrentMediaTime())
+            }
             .accessibilityAction(named: "Right Click") { send([.click(.right, count: 1)], at: CACurrentMediaTime()) }
     }
 
@@ -823,8 +825,8 @@ private extension PointerOp {
 ///
 /// Sending on the frame clock, rather than when the previous reply lands,
 /// gives the Mac a steady stream instead of one jump per round trip. Network
-/// jitter still bunches arrivals; replaying on a clock of the Mac's own would
-/// be the next step if that shows.
+/// jitter still bunches arrivals, which `StreamingPointer` evens out on the
+/// Mac's own clock: this is the sender where there's no stream.
 @MainActor
 final class RemotePointer {
     /// Hands a command to the transport before returning, so commands keep
@@ -1393,7 +1395,7 @@ private struct StreamStats {
 }
 
 #Preview("Trackpad") {
-    TrackpadControl(platform: TrackpadApp(), isCompact: false)
+    TrackpadControl(isCompact: false)
         .environmentObject(
             AppController(sshClient: SSHClient(), platformRegistry: PlatformRegistry())
         )
