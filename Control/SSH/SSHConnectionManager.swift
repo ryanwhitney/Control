@@ -666,7 +666,7 @@ class SSHConnectionManager: ObservableObject, SSHClientProtocol {
         let stream = client.openPointerStream(
             command: command,
             onLine: { [weak self] line in
-                self?.noteCommandResponded()
+                self?.notePointerStreamResponded()
                 onLine(line)
             },
             onClose: onClose

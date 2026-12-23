@@ -243,7 +243,9 @@ final class StreamingPointer {
         }
     }
 
-    private func keepAliveTick() {
+    /// Nothing is written while the trackpad is idle: a write counts as use
+    /// to the connection's heartbeat, which would then never slow down.
+    func keepAliveTick() {
         guard let stream, isReady else { return }
         let time = now()
         if held || !underWay.isEmpty { stream.write(PointerStreamScript.keepAlive(at: time)) }

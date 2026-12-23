@@ -42,7 +42,6 @@ enum PointerOp: Equatable {
     /// The left button, held for a drag.
     case press
     case release
-    case missionControl
 }
 
 extension PointerOp {
@@ -99,7 +98,7 @@ struct OpenGestures: Equatable {
             phase == .ended ? close(.magnify) : open(.magnify)
         case .rotate(_, let phase):
             phase == .ended ? close(.rotate) : open(.rotate)
-        case .move, .click, .press, .release, .missionControl:
+        case .move, .click, .press, .release:
             break
         }
     }
@@ -112,7 +111,7 @@ extension PointerOp {
         case .scroll(_, _, let phase): return phase.isCoast ? .coast : .scroll
         case .magnify: return .magnify
         case .rotate: return .rotate
-        case .move, .click, .press, .release, .missionControl: return nil
+        case .move, .click, .press, .release: return nil
         }
     }
 

@@ -515,19 +515,7 @@ struct TrackpadGestureTests {
         #expect(gestures.update(touches: [], at: 0.25) == [.release])
     }
 
-    @Test func threeFingersUpOpenMissionControlOnce() {
-        var gestures = TrackpadGestures()
-        _ = gestures.update(touches: [a, b, c], at: 0)
-        var ops: [PointerOp] = []
-        for step in 1...10 {
-            let up = -CGFloat(step) * 10
-            ops += gestures.update(touches: [a.offset(dy: up), b.offset(dy: up), c.offset(dy: up)], at: 0.06 + Double(step) * 0.016)
-        }
-        ops += gestures.update(touches: [], at: 0.5)
-        #expect(ops == [.missionControl])
-    }
-
-    @Test func fourFingersUpOpenMissionControlEvenWhereThreeDrag() {
+    @Test func fourFingersDoNothingEvenWhereThreeDrag() {
         var gestures = TrackpadGestures()
         gestures.threeFingerDrags = true
         _ = gestures.update(touches: [a, b, c, d], at: 0)
@@ -537,11 +525,11 @@ struct TrackpadGestureTests {
             ops += gestures.update(touches: [a, b, c, d].map { $0.offset(dy: up) }, at: 0.06 + Double(step) * 0.016)
         }
         ops += gestures.update(touches: [], at: 0.5)
-        #expect(ops == [.missionControl])
+        #expect(ops.isEmpty)
     }
 
-    @Test func threeFingersSidewaysOrDownDoNothing() {
-        for (dx, dy) in [(80.0, 0.0), (-80.0, 0.0), (0.0, 80.0)] {
+    @Test func threeFingersThatDoNotDragDoNothing() {
+        for (dx, dy) in [(80.0, 0.0), (-80.0, 0.0), (0.0, 80.0), (0.0, -100.0)] {
             var gestures = TrackpadGestures()
             _ = gestures.update(touches: [a, b, c], at: 0)
             var ops: [PointerOp] = []
@@ -1113,18 +1101,18 @@ struct PointerScriptTests {
         )
     }
 
-    @Test func pinchRotateAndMissionControlBecomeCalls() {
+    @Test func pinchAndRotateBecomeCalls() {
         var held = false
         var remainder: (dx: Double, dy: Double) = (0, 0)
         var open = OpenGestures()
         let line = PointerScript.line(
             for: [.magnify(0.1, phase: .began), .magnify(-0.004, phase: .changed), .magnify(0, phase: .ended),
-                  .rotate(2.5, phase: .began), .rotate(0, phase: .ended), .missionControl],
+                  .rotate(2.5, phase: .began), .rotate(0, phase: .ended)],
             held: &held,
             scrollRemainder: &remainder,
             open: &open
         )
-        #expect(line == "TP.g(8,0,1);TP.g(8,0.10000,2);TP.g(8,-0.00400,2);TP.g(8,0,4);TP.g(5,0,1);TP.g(5,2.50000,2);TP.g(5,0,4);TP.mc()")
+        #expect(line == "TP.g(8,0,1);TP.g(8,0.10000,2);TP.g(8,-0.00400,2);TP.g(8,0,4);TP.g(5,0,1);TP.g(5,2.50000,2);TP.g(5,0,4)")
     }
 
     @Test func stepsOfOneGestureMerge() {
@@ -1611,7 +1599,7 @@ struct StreamingPointerTests {
         _ = pointer.send([.scroll(dx: 0, dy: 3, phase: .began), .scroll(dx: 0, dy: 0, phase: .ended)], at: 1, via: opener.open)
         _ = pointer.send([.scroll(dx: 2, dy: 0, phase: .coastBegan), .scroll(dx: 1, dy: 0, phase: .coasting), .scroll(dx: 0, dy: 0, phase: .coastEnded)], at: 1.1, via: opener.open)
         _ = pointer.send([.magnify(0.0125, phase: .began), .magnify(0, phase: .ended)], at: 1.2, via: opener.open)
-        _ = pointer.send([.rotate(-1.5, phase: .changed), .missionControl], at: 1.3, via: opener.open)
+        _ = pointer.send([.rotate(-1.5, phase: .changed)], at: 1.3, via: opener.open)
         let stream = try #require(opener.streams.first)
         #expect(stream.written == """
             s 1000.0 0.00 3.00 1
@@ -1622,7 +1610,6 @@ struct StreamingPointerTests {
             z 1200.0 0.01250 1
             z 1200.0 0.00000 4
             o 1300.0 -1.50000 2
-            x 1300.0
 
             """)
     }
@@ -1642,6 +1629,35 @@ struct StreamingPointerTests {
         #expect(stream.written.hasPrefix("m 9000.0 5.00 1.00\nc 9000.0 0 1\ns 9000.0 0.00 5.00 1\nm 9000.0 2.00 2.00\n"))
         _ = pointer.send([.move(dx: 1, dy: 1)], at: 9.5, via: opener.open)
         #expect(stream.written.hasSuffix("m 9500.0 1.00 1.00\n"), "once ready, ops go as they come")
+    }
+
+    /// A write counts as use to the connection's heartbeat.
+    @Test func onlyAStreamInUseKeepsWriting() async throws {
+        final class Clock { var time: CFTimeInterval = 10 }
+        let clock = Clock()
+        let opener = Opener()
+        let pointer = StreamingPointer(now: { clock.time })
+        pointer.prepare(via: opener.open)
+        opener.lineHandlers[0]("r")
+        await settle()
+        let stream = try #require(opener.streams.first)
+        for later in [0.3, 5, 60, 600] {
+            clock.time = 10 + later
+            pointer.keepAliveTick()
+        }
+        #expect(stream.written.isEmpty, "idle, it says nothing")
+
+        clock.time = 700
+        _ = pointer.send([.press], at: 700, via: opener.open)
+        clock.time = 700.3
+        pointer.keepAliveTick()
+        #expect(stream.written.hasPrefix("d 700000.0\nk 700300.0\n"))
+        clock.time = 701
+        _ = pointer.send([.release], at: 701, via: opener.open)
+        stream.written = ""
+        clock.time = 760
+        pointer.keepAliveTick()
+        #expect(stream.written.isEmpty, "nor once the button is up again")
     }
 
     /// The connection drops mid-drag and the finger lifts with no stream to
@@ -1818,8 +1834,6 @@ struct PointerJavaScriptTests {
             CGEventSetType: function (e, t) { e.t = t },
             CGEventSetIntegerValueField: function (e, f, v) { e.f[f] = v },
             CGEventSetDoubleValueField: function (e, f, v) { e.f[f] = v },
-            NSURL: {fileURLWithPath: function (p) { return p }},
-            NSWorkspace: {sharedWorkspace: {openURL: function (u) { log.push({t: 'open', u: u, f: {}}) }}},
             CGEventPost: function (tap, e) { e.at = clock; log.push(e); if (e.p) mouse = e.p },
             CFRelease: function () {}
         }
@@ -1884,6 +1898,34 @@ struct PointerJavaScriptTests {
         #expect(context.evaluateScript("log[1].at - log[0].at >= 16 && log[3].at - log[2].at >= 16").toBool())
     }
 
+    /// Two seconds of movement delivered at once, as after a Wi-Fi stall.
+    private static let stall = """
+        function m(t) { RP.line('m ' + t + ' 1 0') }
+        m(0); play(100); clock = 2100
+        for (var t = 16; t <= 2000; t += 16) m(t)
+        """
+
+    @Test func movementHeldUpByAStallCatchesUpAtOnce() throws {
+        let context = try makeContext(replaying: true)
+        context.evaluateScript(Self.stall + "; log = []; play(16)")
+        #expect(context.evaluateScript("Math.round(mouse.x)").toInt32() == 226, "all of it, none lost")
+        #expect(context.evaluateScript("log.length").toInt32() == 1)
+    }
+
+    @Test func aDragHeldUpByAStallKeepsItsOrder() throws {
+        let context = try makeContext(replaying: true)
+        context.evaluateScript(Self.stall + "; RP.line('d 2000'); m(2008); RP.line('u 2016'); m(2024); log = []; play(100)")
+        #expect(types(context) == [5, 1, 6, 2, 5])
+        #expect(context.evaluateScript("RP.held").toBool() == false)
+    }
+
+    @Test func clicksHeldUpByAStallPlayInOrder() throws {
+        let context = try makeContext(replaying: true)
+        context.evaluateScript(Self.stall + "; RP.line('c 500 0 1'); RP.line('c 1900 1 1'); log = []; play(100)")
+        #expect(types(context) == [5, 1, 2, 3, 4])
+        #expect(context.evaluateScript("log[2].at - log[1].at >= 20 && log[4].at - log[3].at >= 20").toBool(), "each still held a moment")
+    }
+
     /// The fields of every scroll event posted, as [dy, phase, momentum].
     private func scrolls(_ context: JSContext) -> [[Int]]? {
         context.evaluateScript("log.filter(function (e) { return e.t == 22 }).map(function (e) { return [e.y, e.f[99] || 0, e.f[123] || 0] })")
@@ -1912,12 +1954,6 @@ struct PointerJavaScriptTests {
         context.evaluateScript("TP.g(8,0,1);TP.g(8,0.05,2);TP.g(5,3,2);TP.g(8,0,4)")
         #expect(types(context) == [29, 29, 29, 29])
         #expect(context.evaluateScript("log.map(function (e) { return e.f[110] + ':' + e.f[113] + ':' + e.f[132] }).join(' ')").toString() == "8:0:1 8:0.05:2 5:3:2 8:0:4")
-    }
-
-    @Test func missionControlIsOpenedAsAnApp() throws {
-        let context = try makeContext()
-        #expect(context.evaluateScript("TP.mc()").toInt32() == 1)
-        #expect(context.evaluateScript("log[0].u").toString() == "/System/Applications/Mission Control.app")
     }
 
     @Test func aReplayedScrollBeginsGoesOnAndEnds() throws {
@@ -1991,12 +2027,6 @@ struct PointerJavaScriptTests {
         context.evaluateScript("RP.line('s 0 0 12 1'); play(200); log = []; for (var i = 0; i < 10; i++) { RP.line('k ' + clock); play(300) }")
         #expect(scrolls(context) == [])
         #expect(context.evaluateScript("RP.open()").toBool())
-    }
-
-    @Test func aReplayedMissionControlRunsInItsTurn() throws {
-        let context = try makeContext(replaying: true)
-        context.evaluateScript("RP.line('x 0'); play(200)")
-        #expect(context.evaluateScript("log.length == 1 && log[0].t == 'open'").toBool())
     }
 
     @Test func losingThePhoneMidClickLetsGo() throws {

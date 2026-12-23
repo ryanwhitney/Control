@@ -14,8 +14,9 @@ import Foundation
 ///  * two fingers scroll, content following them, and coast after a flick;
 ///  * two fingers moving apart or together zoom, and turning about each
 ///    other rotate;
-///  * three fingers drag, where the Mac's own trackpad is set to;
-///  * otherwise three fingers, or four, swiped up open Mission Control.
+///  * three fingers drag, where the Mac's own trackpad is set to.
+///
+/// Three fingers otherwise, and four, do nothing.
 struct TrackpadGestures {
     struct Tuning {
         /// Movement under this, early in a touch, is still a tap.
@@ -80,8 +81,6 @@ struct TrackpadGestures {
         /// Three or four fingers wait this long after the last one lands
         /// before meaning anything, so a fourth isn't taken for a late start.
         var multiFingerSettle: TimeInterval = 0.05
-        /// How far up three or four fingers go to open Mission Control.
-        var swipeDistance: CGFloat = 50
     }
 
     private enum Mode {
@@ -93,8 +92,8 @@ struct TrackpadGestures {
         case scrollEnding
         case pinching
         case rotating
-        /// Three or four fingers, not dragging: waiting to see where they go.
-        case swiping
+        /// Three or four fingers, not dragging: they do nothing.
+        case idle
         /// Fingers left over from a gesture that's done: they mustn't jump
         /// the pointer.
         case ignoring
@@ -162,7 +161,7 @@ struct TrackpadGestures {
         guard touchCount > 0 else { return false }
         if isDragging { return true }
         switch mode {
-        case .scrolling, .scrollEnding, .pinching, .rotating, .swiping: return true
+        case .scrolling, .scrollEnding, .pinching, .rotating, .idle: return true
         case .undecided, .pointing, .ignoring: return false
         }
     }
@@ -217,7 +216,7 @@ struct TrackpadGestures {
             case .rotating:
                 mode = .ignoring
                 return [.rotate(0, phase: .ended)]
-            case .swiping:
+            case .idle:
                 mode = .ignoring
             case .pointing, .ignoring:
                 // Fingers seldom land together, and the first is often
@@ -252,7 +251,7 @@ struct TrackpadGestures {
                 stopsCoast = true
             case .pinching: ops.append(.magnify(0, phase: .ended))
             case .rotating: ops.append(.rotate(0, phase: .ended))
-            case .undecided, .pointing, .swiping, .ignoring: break
+            case .undecided, .pointing, .idle, .ignoring: break
             }
         }
         if stopsCoast { ops.append(.scroll(dx: 0, dy: 0, phase: .coastEnded)) }
@@ -336,7 +335,7 @@ struct TrackpadGestures {
         recentMoves.append((time, elapsed, delta))
 
         switch mode {
-        case .ignoring, .scrollEnding:
+        case .ignoring, .scrollEnding, .idle:
             return []
         case .scrolling:
             return [scroll(delta, phase: .changed)]
@@ -351,8 +350,6 @@ struct TrackpadGestures {
             defer { lastAngle = angle }
             let turned = Self.degrees(from: lastAngle, to: angle)
             return turned == 0 ? [] : [.rotate(turned, phase: .changed)]
-        case .swiping:
-            return swipe(to: centroid)
         case .undecided:
             if time - startTime < tuning.dragHold, travel > tuning.dragHoldSlop { dragArmed = false }
             let slop = time - startTime > tuning.tapMaxDuration ? tuning.restingSlop : tuning.tapSlop
@@ -370,8 +367,8 @@ struct TrackpadGestures {
                     isDragging = true
                     return [.press, pointerMove(sinceStart)]
                 }
-                mode = .swiping
-                return swipe(to: centroid)
+                mode = .idle
+                return []
             }
             if maxTouches >= 2 {
                 mode = .ignoring
@@ -428,14 +425,6 @@ struct TrackpadGestures {
         return [scroll(sinceStart, phase: .began)]
     }
 
-    private mutating func swipe(to centroid: CGPoint) -> [PointerOp] {
-        let dx = centroid.x - startCentroid.x
-        let up = startCentroid.y - centroid.y
-        guard up >= tuning.swipeDistance, up > abs(dx) * 1.5 else { return [] }
-        mode = .ignoring
-        return [.missionControl]
-    }
-
     private mutating func end(at time: TimeInterval) -> [PointerOp] {
         defer { dragArmed = false }
         if isDragging {
@@ -472,7 +461,7 @@ struct TrackpadGestures {
         case .rotating:
             lastTapTime = nil
             return [.rotate(0, phase: .ended)]
-        case .pointing, .ignoring, .swiping:
+        case .pointing, .ignoring, .idle:
             lastTapTime = nil
             return []
         case .undecided:

@@ -20,7 +20,6 @@ import Foundation
 ///     m <t> <dx> <dy>       move        s <t> <dx> <dy> <p>   scroll
 ///     c <t> <b> <n>         click       d <t> / u <t>         button down / up
 ///     z <t> <amount> <p>    pinch       o <t> <degrees> <p>   rotate
-///     x <t>                 Mission Control
 ///     k <t>                 keep-alive  e <id>                echo request
 ///
 /// `<p>` is where a gesture is in its life: 1 began, 2 changed, 4 ended, and
@@ -45,10 +44,13 @@ enum PointerStreamScript {
     ///    follows the 90th-percentile jitter, 8–60 ms: up fast, down slowly.
     ///  * Each move is spread over the gap since the previous one, so 60 Hz
     ///    samples still move the pointer every frame. Late ones chain behind
-    ///    whatever is playing, at 1.5× speed, instead of jumping.
+    ///    whatever is playing, at 1.5× speed, instead of jumping. Past
+    ///    `RP.maxBehind` of that (a Wi-Fi stall) they do jump, or the pointer
+    ///    would trail the finger for seconds.
     ///  * Clicks and button changes wait for the movement before them, and
     ///    movement after them waits for them. A click's two halves are
-    ///    separate entries, `TP.gap` apart, so the loop never sleeps for one.
+    ///    separate entries, `TP.gap` apart, so the loop sleeps for one only
+    ///    when catching up.
     ///  * A held button is let go after 1.5 s without input, and when stdin
     ///    ends, so a lost phone can't leave the Mac mid-drag. A scroll, pinch
     ///    or rotation still open then is ended the same way.
@@ -60,6 +62,7 @@ enum PointerStreamScript {
     var RP = {queue: [], segments: [], held: false, lastInput: 0, transits: [], delay: 30,
               moveEnd: -1e9, scrollEnd: -1e9, moveP: -1e9, scrollP: -1e9, sx: 0, sy: 0, clicking: null,
               sm: 0, sb: false, gk: 0, qt: -1e9,
+              maxBehind: 250,
               buffer: '', late: 0, out: $.NSFileHandle.fileHandleWithStandardOutput}
     RP.now = function () { return $.NSProcessInfo.processInfo.systemUptime * 1000 }
     RP.say = function (s) { RP.out.writeData($(s + '\n').dataUsingEncoding($.NSUTF8StringEncoding)) }
@@ -127,7 +130,6 @@ enum PointerStreamScript {
         else if (v.k == 'E') { if (v.n == 2 && !RP.sm) TP.s(0, 0, 0, 3); else if (RP.sm == v.n) RP.endScroll() }
         else if (v.k == 'z') RP.gesture(8, v.v, v.n)
         else if (v.k == 'o') RP.gesture(5, v.v, v.n)
-        else if (v.k == 'x') TP.mc()
     }
     RP.letGo = function () {
         if (RP.held) TP.b(0)
@@ -141,8 +143,19 @@ enum PointerStreamScript {
         RP.held = false; RP.clicking = null
     }
     RP.open = function () { return RP.held || RP.sm || RP.gk }
+    RP.catchUp = function (n) {
+        while (RP.queue.length) {
+            var v = RP.queue.shift()
+            RP.advance(v.at)
+            if (v.k == 'C') $.NSThread.sleepForTimeInterval(TP.gap / 1000)
+            RP.act(v)
+        }
+        RP.advance(Infinity)
+        RP.moveEnd = RP.scrollEnd = RP.qt = n
+    }
     RP.tick = function () {
         var n = RP.now()
+        if (Math.max(RP.moveEnd, RP.scrollEnd, RP.qt) - n > RP.maxBehind) RP.catchUp(n)
         while (RP.queue.length && RP.queue[0].at <= n) { var v = RP.queue.shift(); RP.advance(v.at); RP.act(v) }
         RP.advance(n)
         if (RP.open() && !RP.segments.length && n - RP.lastInput > 1500) RP.letGo()
@@ -229,7 +242,6 @@ enum PointerStreamScript {
         case .scroll(let dx, let dy, let phase): return "s \(t) \(number(dx)) \(number(dy)) \(code(phase))\n"
         case .magnify(let amount, let phase): return "z \(t) \(PointerScript.fine(amount)) \(code(phase))\n"
         case .rotate(let degrees, let phase): return "o \(t) \(PointerScript.fine(degrees)) \(code(phase))\n"
-        case .missionControl: return "x \(t)\n"
         case .click(let button, let count): return "c \(t) \(button == .right ? 1 : 0) \(max(1, count))\n"
         case .press: return "d \(t)\n"
         case .release: return "u \(t)\n"

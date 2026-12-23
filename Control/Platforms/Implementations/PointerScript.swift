@@ -66,12 +66,12 @@ enum PointerScript {
         // and out of order, the last of them not at all. Measured on macOS
         // 27.3: 1 ms apart is enough, and this is a few times that.
         "TP.sg=4",
-        "TP.now=function(){return Date.now()}",
+        // Not the wall clock: set back, it would make `TP.s` sleep that long.
+        "TP.now=function(){return $.NSProcessInfo.processInfo.systemUptime*1000}",
         // Fields 99 and 123 are where in its life the scroll is, under the
         // fingers and coasting after them.
         "TP.s=function(dx,dy,p,m){var w=TP.sl+TP.sg-TP.now();if(w>0)$.NSThread.sleepForTimeInterval(w/1000);var e=$.CGEventCreateScrollWheelEvent2(null,0,2,dy,dx,0);$.CGEventSetIntegerValueField(e,88,1);if(p)$.CGEventSetIntegerValueField(e,99,p);if(m)$.CGEventSetIntegerValueField(e,123,m);TP.post(e);TP.sl=TP.now();return 1}",
         "TP.g=function(k,v,p){var e=$.CGEventCreate(null);$.CGEventSetType(e,29);$.CGEventSetIntegerValueField(e,110,k);$.CGEventSetDoubleValueField(e,113,v);$.CGEventSetIntegerValueField(e,132,p);TP.post(e);return 1}",
-        "TP.mc=function(){$.NSWorkspace.sharedWorkspace.openURL($.NSURL.fileURLWithPath('/System/Applications/Mission Control.app'));return 1}",
     ]
 
     /// Asks whether the Mac's own trackpad drags with three fingers, so the
@@ -127,8 +127,6 @@ enum PointerScript {
                 appendGesture(8, fine(amount), phase, .magnify, to: &calls, open: &open)
             case .rotate(let degrees, let phase):
                 appendGesture(5, fine(degrees), phase, .rotate, to: &calls, open: &open)
-            case .missionControl:
-                calls.append("TP.mc()")
             case .click(let button, let count):
                 calls.append("TP.c(\(button == .right ? 1 : 0),\(max(1, count)))")
             case .press:

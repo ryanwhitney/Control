@@ -172,6 +172,17 @@ final class TrackpadTouchView: UIView, UIGestureRecognizerDelegate {
         registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (view: TrackpadTouchView, _) in
             view.prepareGlow()
         }
+        // Display links pause in the background, so a coast left running
+        // would arrive as one jump on return.
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(sceneDidEnterBackground(_:)),
+            name: UIScene.didEnterBackgroundNotification, object: nil
+        )
+    }
+
+    @objc private func sceneDidEnterBackground(_ notification: Notification) {
+        guard notification.object as? UIScene === window?.windowScene else { return }
+        cancelGesture()
     }
 
     required init?(coder: NSCoder) {
@@ -393,7 +404,7 @@ final class TrackpadTouchView: UIView, UIGestureRecognizerDelegate {
         guard !ops.isEmpty else { return }
         if ops.contains(.press) {
             dragFeedback.impactOccurred()
-        } else if ops.contains(where: \.isClick) || ops.contains(.missionControl) {
+        } else if ops.contains(where: \.isClick) {
             clickFeedback.impactOccurred()
         }
         onOps(ops, time)

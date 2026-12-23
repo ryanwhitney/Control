@@ -134,6 +134,17 @@ extension SSHConnectionManager {
         }
     }
 
+    /// A line from the pointer stream. The stream has a channel of its own, so
+    /// it can work on a Mac whose interactive channels don't: it shows a
+    /// connection that has already answered is still alive, but mustn't hold
+    /// off the Compatibility fallback on one that never has.
+    nonisolated func notePointerStreamResponded() {
+        Task { @MainActor [weak self] in
+            guard let self, self.connectionEverResponded else { return }
+            self.noteCommandResponded()
+        }
+    }
+
     private func handleHeartbeatFailure(reason: String) {
         consecutiveHeartbeatFailures += 1
         connectionLog("⚠️ Heartbeat failure (#\(consecutiveHeartbeatFailures)): \(reason)")
