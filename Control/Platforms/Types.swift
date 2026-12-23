@@ -4,6 +4,7 @@ import SwiftUI
 enum ControlStyle: Equatable {
     case transport
     case keyPad
+    case trackpad
 }
 
 enum AppAction: Identifiable, Equatable {

@@ -33,4 +33,16 @@ struct ShellCommandUtilities {
         APPLESCRIPT"
         """
     }
+
+    /// The same for JavaScript for Automation, run by `osascript` directly:
+    /// ~77 ms a call against ~170 ms through AppleScript's `run script`, which
+    /// starts an AppleScript interpreter and then a JavaScript one inside it.
+    /// Errors go to stderr, which the channel returns as output.
+    static func wrapJavaScriptForBash(_ javaScript: String) -> String {
+        """
+        bash -c "osascript -l JavaScript << 'JAVASCRIPT'
+        \(escapeBashString(javaScript))
+        JAVASCRIPT"
+        """
+    }
 }

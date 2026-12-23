@@ -100,7 +100,7 @@ struct FullControlCopy {
             ),
             Fact(
                 symbol: "hand.rays.fill",
-                headline: "Control uses it only for your \(Self.list(sends))",
+                headline: "Control uses it for your \(Self.list(sends))",
                 detail: "Control is open source, so anyone can review its code. You’re still choosing to trust it with a powerful permission."
             ),
             Fact(

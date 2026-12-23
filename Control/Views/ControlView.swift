@@ -12,8 +12,8 @@ struct ControlView: View, SSHConnectedView {
     }
 
     /// A connection set up before Keyboard existed: it has a saved app list and
-    /// Keyboard isn't in it. An empty list doesn't count — the platforms then
-    /// come from the defaults, which include Keyboard.
+    /// Keyboard isn't in it. An empty list doesn't count: the platforms then
+    /// come from the defaults.
     private var isPreKeyboardConnection: Bool {
         !enabledPlatforms.isEmpty && !enabledPlatforms.contains("keyboard")
     }
@@ -434,6 +434,7 @@ struct ControlView: View, SSHConnectedView {
         .toolbarTitleDisplayMode(.inline)
         .toolbarRole(.editor)
         .id(enabledPlatforms) // Force recreation when platforms change
+        .background(PagerSwipeReach(pagerIdentity: enabledPlatforms))
         .toolbar { controlToolbar }
         .onAppear {
             viewLog("View appeared", view: "ControlView")

@@ -24,6 +24,28 @@ protocol SSHClientProtocol {
     /// queue behind itself. False when each command gets its own channel
     /// (legacy), where a bulk refresh runs concurrently and is fine.
     var serializesAppCommands: Bool { get }
+
+    /// Runs JavaScript for Automation on the pointer channel, apart from the
+    /// AppleScript channels so pointer traffic never queues behind a status
+    /// read. Its output comes back the way AppleScript's does.
+    func executeJavaScript(_ script: String, description: String?, completion: @escaping (Result<String, Error>) -> Void)
+
+    /// True when one JavaScript interpreter serves every `executeJavaScript`
+    /// call, in the order they were made, so what a script defines is there for
+    /// the next and calls can be sent without waiting for replies. Callers must
+    /// still cope with losing it: a reconnect or rebuild starts a fresh one.
+    /// False when each call gets its own interpreter: they run concurrently
+    /// and can finish in any order.
+    var keepsJavaScriptState: Bool { get }
+
+    /// Starts `command` as a long-running process on its own channel, for the
+    /// trackpad's replay stream. Nil when the transport can't hold one open,
+    /// and the trackpad falls back to `executeJavaScript`.
+    func openPointerStream(
+        command: String,
+        onLine: @escaping @Sendable (String) -> Void,
+        onClose: @escaping @Sendable () -> Void
+    ) -> PointerStreaming?
 }
 
 // Default implementation for optional description parameter
@@ -45,4 +67,14 @@ extension SSHClientProtocol {
     /// Streaming is the default transport and serialises app commands on one
     /// channel. Transports that open a channel per command override this.
     var serializesAppCommands: Bool { true }
+
+    /// Compatibility opens a fresh channel per command by design, so it has no
+    /// stream to offer.
+    func openPointerStream(
+        command: String,
+        onLine: @escaping @Sendable (String) -> Void,
+        onClose: @escaping @Sendable () -> Void
+    ) -> PointerStreaming? {
+        nil
+    }
 }

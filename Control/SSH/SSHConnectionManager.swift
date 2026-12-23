@@ -60,7 +60,8 @@ class SSHConnectionManager: ObservableObject, SSHClientProtocol {
     /// The transport the *current* connection was built with. Used to decide
     /// whether an unresponsive connection is a streaming-layer failure worth
     /// auto-falling-back (vs. a Compatibility connection, which we leave alone).
-    private var activeConnectionMethod: ConnectionMethod?
+    /// Published for the trackpad page, which says when it's in Compatibility.
+    @Published private(set) var activeConnectionMethod: ConnectionMethod?
     /// Transient, non-persisted transport override applied on the next connect.
     /// Set when we auto-fall-back to Compatibility for a Mac whose Fast/streaming
     /// layer is broken; lasts the app session unless the user makes an explicit
@@ -192,6 +193,10 @@ class SSHConnectionManager: ObservableObject, SSHClientProtocol {
     /// can pick a refresh strategy without knowing which transport is selected.
     nonisolated var serializesAppCommands: Bool {
         sshClient.serializesAppCommands
+    }
+
+    nonisolated var keepsJavaScriptState: Bool {
+        sshClient.keepsJavaScriptState
     }
 
     /// The recorded host key for each Mac. Every connect goes through
@@ -638,6 +643,37 @@ class SSHConnectionManager: ObservableObject, SSHClientProtocol {
         }
     }
 
+    nonisolated func executeJavaScript(_ script: String, description: String?, completion: @escaping (Result<String, Error>) -> Void) {
+        lastActivityAt = Date()
+        client.executeJavaScript(script, description: description) { [weak self] result in
+            if case .success = result {
+                self?.noteCommandResponded()
+            }
+            completion(result)
+        }
+    }
+
+    nonisolated func openPointerStream(
+        command: String,
+        onLine: @escaping @Sendable (String) -> Void,
+        onClose: @escaping @Sendable () -> Void
+    ) -> PointerStreaming? {
+        lastActivityAt = Date()
+        // The stream never passes through here again, so it's wrapped: its
+        // writes are the user's activity and its lines the Mac's replies,
+        // which the heartbeat would otherwise never hear about and back off
+        // to its slowest in the middle of continuous use.
+        let stream = client.openPointerStream(
+            command: command,
+            onLine: { [weak self] line in
+                self?.notePointerStreamResponded()
+                onLine(line)
+            },
+            onClose: onClose
+        )
+        return stream.map { ActivityNotingStream(stream: $0, manager: self) }
+    }
+
     nonisolated func executeCommandIsolated(_ command: String, description: String?, completion: @escaping (Result<String, Error>) -> Void) {
         lastActivityAt = Date()
         client.executeCommandIsolated(command, description: description) { [weak self] result in
@@ -647,4 +683,22 @@ class SSHConnectionManager: ObservableObject, SSHClientProtocol {
             completion(result)
         }
     }
+}
+
+/// Counts a pointer stream's writes as activity; see `openPointerStream`.
+private final class ActivityNotingStream: PointerStreaming {
+    private let stream: PointerStreaming
+    private weak var manager: SSHConnectionManager?
+
+    init(stream: PointerStreaming, manager: SSHConnectionManager) {
+        self.stream = stream
+        self.manager = manager
+    }
+
+    func write(_ text: String) {
+        manager?.lastActivityAt = Date()
+        stream.write(text)
+    }
+
+    func close() { stream.close() }
 }

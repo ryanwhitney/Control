@@ -7,7 +7,7 @@ enum AssistiveAccessNeed: Equatable {
     /// Keys go only to the platform's own app.
     case ownApp
     /// Events go to whatever is in front. The strings fill in the explanation:
-    /// "works like an external `device`", "uses it only for your `sends`".
+    /// "works like an external `device`", "uses it for your `sends`".
     case allApps(device: String, sends: String)
 
     var isAllApps: Bool {
@@ -68,5 +68,13 @@ enum PermissionGuidance: Equatable {
 extension Collection where Element == any AppPlatform {
     var needingFullControl: [any AppPlatform] {
         filter { $0.assistiveAccessNeed.isAllApps }
+    }
+
+    /// What a Mac starts with. Apps needing full control wait to be chosen
+    /// where that means the override behind a warning, and for as long as
+    /// the Mac's version isn't known.
+    func defaultSelection(on macOSVersion: MacOSVersion?) -> Set<String> {
+        let overrides = macOSVersion?.usesProtectionOverride ?? true
+        return Set(filter { $0.defaultEnabled && !(overrides && $0.assistiveAccessNeed.isAllApps) }.map(\.id))
     }
 }

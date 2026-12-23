@@ -26,6 +26,8 @@ struct PlatformControl: View {
     @State private var showingExperimentalAlert = false
     @State private var showingKeyPadEditor = false
     @State private var permissionHelpKind: PermissionKind?
+    @State private var showingCompatibilityInfo = false
+    @ObservedObject private var connectionManager = SSHConnectionManager.shared
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -45,15 +47,18 @@ struct PlatformControl: View {
     /// and volume row below would otherwise make look low.
     private static let lift: CGFloat = 27
 
-    // Four rows to the transport row's one, so it gets less of the portrait
-    // whitespace or its bottom row lands under the volume slider.
     private var isKeyPad: Bool { platform.controlStyle == .keyPad }
+
+    // The key pad and the trackpad are four rows tall to the transport row's
+    // one, so they get less of the portrait whitespace or their bottom lands
+    // under the volume slider.
+    private var hasTallControls: Bool { platform.controlStyle != .transport }
 
     // Landscape keeps these tight so the controls get the remaining height,
     // which the key pad sizes its caps from.
     private var titleBottomPadding: CGFloat {
         if isLandscape { return 4 }
-        return (isKeyPad ? 20 : 50) * controlScale
+        return (hasTallControls ? 20 : 50) * controlScale
     }
 
     /// Sits the fix-it button clear of the readout rather than tucked under it.
@@ -66,7 +71,7 @@ struct PlatformControl: View {
     /// of the key pad's caps.
     private var readoutBottomPadding: CGFloat {
         if isLandscape { return 4 }
-        let base = (isKeyPad ? 24 : 60) * controlScale
+        let base = (hasTallControls ? 24 : 60) * controlScale
         guard state.permissionKind != nil else { return base }
         return max(8, base - Self.permissionButtonAllowance)
     }
@@ -145,7 +150,7 @@ struct PlatformControl: View {
             lift: isLandscape ? 0 : Self.lift,
             fold: layout.fold
         ) {
-            VStack(spacing: isKeyPad ? 0 : 4) {
+            VStack(spacing: hasTallControls ? 0 : 4) {
                 HStack {
                     Text(platform.name)
                         .font(isLarge ? .title : .body)
@@ -191,28 +196,35 @@ struct PlatformControl: View {
                 }
                 .padding(.bottom, titleBottomPadding)
                 VStack(spacing: Self.permissionButtonGap) {
-                    VStack(alignment: .center) {
-                        Text(state.title)
-                            .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
-                            .multilineTextAlignment(.center)
-                            .id("\(platform.name)_title")
-                            .frame(maxWidth: .infinity)
-                        if !isKeyPad { Text(state.subtitle)
-                                .fontWeight(.semibold)
-                                .lineLimit(2)
+                    if showsCompatibilityNote {
+                        compatibilityNote
+                    } else {
+                        VStack(alignment: .center) {
+                            // A space when blank, so the line keeps its height and
+                            // the controls stay where the neighbouring pages have them.
+                            Text(state.title.isEmpty ? " " : state.title)
+                                .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
                                 .multilineTextAlignment(.center)
-                                .id("\(platform.name)_subtitle")
+                                .id("\(platform.name)_title")
                                 .frame(maxWidth: .infinity)
+                            if !hasTallControls { Text(state.subtitle)
+                                    .fontWeight(.semibold)
+                                    .lineLimit(2)
+                                    .multilineTextAlignment(.center)
+                                    .id("\(platform.name)_subtitle")
+                                    .frame(maxWidth: .infinity)
+                            }
                         }
+                        .accessibilityElement(children: .combine)
+                        .accessibilityHidden(state.title.isEmpty && state.subtitle.isEmpty)
+                        .font(isLarge ? .title2 : .callout)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, minHeight: isLandscape || hasTallControls ? 0 : 40 * controlScale)
+                        .padding(.horizontal, isLandscape || hasTallControls ? 64 : 10)
+                        .transition(.opacity)
+                        .animation(.spring(response: 0.4, dampingFraction: 0.8), value: state.title)
+                        .animation(.spring(response: 0.4, dampingFraction: 0.8), value: state.subtitle)
                     }
-                    .accessibilityElement(children: .combine)
-                    .font(isLarge ? .title2 : .callout)
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, minHeight: isLandscape || isKeyPad ? 0 : 40 * controlScale)
-                    .padding(.horizontal, isLandscape || isKeyPad ? 64 : 10)
-                    .transition(.opacity)
-                    .animation(.spring(response: 0.4, dampingFraction: 0.8), value: state.title)
-                    .animation(.spring(response: 0.4, dampingFraction: 0.8), value: state.subtitle)
 
                     // Outside the readout, which combines its children — a
                     // button folded into that can't be activated.
@@ -248,6 +260,12 @@ struct PlatformControl: View {
                         isCompact: isLandscape,
                         sizeScale: controlScale,
                         isVisible: selectedIndex == pageIndex && !showingKeyPadEditor && permissionHelpKind == nil
+                    )
+                case .trackpad:
+                    TrackpadControl(
+                        isCompact: isLandscape,
+                        sizeScale: controlScale,
+                        isVisible: selectedIndex == pageIndex && permissionHelpKind == nil && !showingCompatibilityInfo
                     )
                 }
             }
@@ -299,6 +317,52 @@ struct PlatformControl: View {
                 permissionHelpKind = nil
             }
         }
+        .sheet(isPresented: $showingCompatibilityInfo) {
+            TrackpadCompatibilityInfo()
+        }
+    }
+
+    /// Compatibility sends each move as a command of its own, which the
+    /// trackpad shows more than any other page, so it says why, in place of a
+    /// readout it doesn't have. A missing permission comes first.
+    private var showsCompatibilityNote: Bool {
+        platform.controlStyle == .trackpad
+            && state.permissionKind == nil
+            && connectionManager.activeConnectionMethod == .compatibility
+    }
+
+    /// How far the note's tap target reaches past its one line: into the gaps
+    /// above and below it, and no further.
+    private var compatibilityNoteReach: (above: CGFloat, below: CGFloat) {
+        let most: CGFloat = 13
+        let below = state.permissionKind == nil ? readoutBottomPadding : Self.permissionButtonGap / 2
+        return (min(most, titleBottomPadding), min(most, below))
+    }
+
+    private var compatibilityNote: some View {
+        let reach = compatibilityNoteReach
+        return Button {
+            showingCompatibilityInfo = true
+        } label: {
+            HStack(spacing: 4) {
+                Text("Compatibility Mode")
+                    .foregroundStyle(.secondary)
+                Image(systemName: "info.circle")
+                    .foregroundStyle(.tint)
+                    .accessibilityHidden(true)
+            }
+            .font(isLarge ? .title2 : .callout)
+            .frame(maxWidth: .infinity)
+            .padding(.top, reach.above)
+            .padding(.bottom, reach.below)
+            .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        // The line keeps its place in the layout; only what's tappable grows.
+        .padding(.top, -reach.above)
+        .padding(.bottom, -reach.below)
+        .accessibilityHint("Explains why the pointer moves less smoothly")
+        .transition(.opacity)
     }
 }
 

@@ -23,12 +23,12 @@ struct SoftKeyboardIntroSheet: View {
                 point(
                     "textformat.abc",
                     title: "Your Mac may autocorrect words along the way.",
-                    detail: "Depending on what app is active."
+                    detail: "Depending on your settings and what app is active."
                 )
                 point(
                     "text.bubble",
                     title: "Autocorrect changes won’t be visible within Control.",
-                    detail: "Instead, we’ll show a preview bubble of what you’ve typed here."
+                    detail: "Control shows a preview of what you type, but that doesn’t reflect any changes your Mac makes."
                 )
             }
         }

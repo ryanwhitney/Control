@@ -7,6 +7,7 @@ class PlatformRegistry: ObservableObject {
     
     // This order is the pager's order, and Choose Apps lists it the same way.
     static let allPlatforms: [any AppPlatform] = [
+        TrackpadApp(),
         KeyboardApp(),
         QuickTimeApp(),
         TVApp(),
@@ -26,7 +27,8 @@ class PlatformRegistry: ObservableObject {
         let savedPlatforms = UserDefaults.standard.array(forKey: "EnabledPlatforms") as? [String]
         let savedExperimentalPlatforms = UserDefaults.standard.array(forKey: "EnabledExperimentalPlatforms") as? [String]
         
-        self.enabledPlatforms = Set(savedPlatforms ?? finalPlatforms.filter { !$0.experimental && $0.defaultEnabled }.map { $0.id })
+        self.enabledPlatforms = savedPlatforms.map(Set.init)
+            ?? finalPlatforms.filter { !$0.experimental }.defaultSelection(on: nil)
         self.enabledExperimentalPlatforms = Set(savedExperimentalPlatforms ?? [])
     }
     

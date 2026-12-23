@@ -13,7 +13,7 @@ class SSHClient: SSHClientProtocol, @unchecked Sendable {
     private let stateLock = NSLock()
     private var connection: Channel?
 
-    /// Executors keyed by physical channel name (e.g. "system", "heartbeat", "app-0")
+    /// Executors keyed by physical channel name (e.g. "system", "heartbeat", "app-0", "pointer")
     private var dedicatedExecutors: [String: ChannelExecutor] = [:]
 
     /// Retrieve an existing executor or create a new one based on the logical key.
@@ -34,7 +34,13 @@ class SSHClient: SSHClientProtocol, @unchecked Sendable {
             throw SSHError.channelNotConnected
         }
 
-        let executor = ChannelExecutor(connection: connection, channelKey: executorKey)
+        let isPointer = executorKey == Self.pointerKey
+        let executor = ChannelExecutor(
+            connection: connection,
+            channelKey: executorKey,
+            language: isPointer ? .javaScript : .appleScript,
+            maxInFlight: isPointer ? Self.pointerCommandsInFlight : 1
+        )
         dedicatedExecutors[executorKey] = executor
         sshLog("☕︎ Channel '\(executorKey)' ready")
         return executor
@@ -45,20 +51,8 @@ class SSHClient: SSHClientProtocol, @unchecked Sendable {
         do {
             let exec = try executor(for: channelKey)
             let result = await exec.run(command: command, description: description)
-            // The executor self-heals from timeouts (it rebuilds its shell and
-            // keeps its queue), so eviction only happens once it has permanently
-            // given up — otherwise we'd destroy the surviving queue with it.
-            if case .failure = result, await exec.isDefunct {
-                let physicalKey = self.physicalKey(for: channelKey)
-                // Evict under the lock via a synchronous helper: NSLock's
-                // lock()/unlock() are unavailable directly in an async context.
-                let evicted = evictExecutor(forKey: physicalKey)
-                if let evicted {
-                    // Close, don't just drop: an evicted executor could still hold
-                    // a live PTY channel (and a remote osascript) otherwise.
-                    await evicted.close()
-                    sshLog("📡 SSHClient: Evicted defunct executor for key '\(physicalKey)' – will recreate on next use")
-                }
+            if case .failure = result {
+                await evictIfDefunct(exec, channelKey: channelKey)
             }
             return result
         } catch {
@@ -67,11 +61,28 @@ class SSHClient: SSHClientProtocol, @unchecked Sendable {
         }
     }
 
+    /// The executor self-heals from timeouts (it rebuilds its shell and keeps
+    /// its queue), so eviction only happens once it has permanently given up —
+    /// otherwise we'd destroy the surviving queue with it.
+    private func evictIfDefunct(_ exec: ChannelExecutor, channelKey: String) async {
+        guard await exec.isDefunct else { return }
+        let physicalKey = self.physicalKey(for: channelKey)
+        // Evict under the lock via a synchronous helper: NSLock's
+        // lock()/unlock() are unavailable directly in an async context.
+        // Identity-checked, so a replacement made meanwhile survives.
+        guard let evicted = evictExecutor(forKey: physicalKey, ifIdenticalTo: exec) else { return }
+        // Close, don't just drop: an evicted executor could still hold
+        // a live PTY channel (and a remote osascript) otherwise.
+        await evicted.close()
+        sshLog("📡 SSHClient: Evicted defunct executor for key '\(physicalKey)' – will recreate on next use")
+    }
+
     /// Remove an executor from the pool under `stateLock`. Synchronous so the
     /// lock is never taken from an async context (a Swift 6 error).
-    private func evictExecutor(forKey key: String) -> ChannelExecutor? {
+    private func evictExecutor(forKey key: String, ifIdenticalTo exec: ChannelExecutor) -> ChannelExecutor? {
         stateLock.lock()
         defer { stateLock.unlock() }
+        guard dedicatedExecutors[key] === exec else { return nil }
         return dedicatedExecutors.removeValue(forKey: key)
     }
 
@@ -84,7 +95,8 @@ class SSHClient: SSHClientProtocol, @unchecked Sendable {
     }
 
     /// Cap keeps ephemeral channels + the persistent ones (system, heartbeat,
-    /// app-0) comfortably under sshd's MaxSessions (default 10).
+    /// app-0, and pointer once the trackpad is used) under sshd's MaxSessions
+    /// (default 10).
     private let isolatedGate = CommandGate(maxInFlight: 4)
 
     /// Isolated commands bypass the shared interpreter entirely: each runs on
@@ -105,6 +117,52 @@ class SSHClient: SSHClientProtocol, @unchecked Sendable {
             }
         }
     }
+
+    /// The pointer's own interpreter: 0.1 ms per event, against ~36 ms for a
+    /// `run script` on the AppleScript channel, which starts a fresh JavaScript
+    /// interpreter each time.
+    ///
+    /// Submitted synchronously, so commands reach the channel in call order:
+    /// the pointer keeps several in flight, and a click must not overtake the
+    /// move before it.
+    func executeJavaScript(_ script: String, description: String?, completion: @escaping (Result<String, Error>) -> Void) {
+        let exec: ChannelExecutor
+        do {
+            exec = try executor(for: Self.pointerKey)
+        } catch {
+            completion(.failure(error))
+            return
+        }
+        nonisolated(unsafe) let completion = completion
+        exec.submit(command: script, description: description) { [weak self] result in
+            completion(result)
+            if case .failure = result {
+                Task { await self?.evictIfDefunct(exec, channelKey: Self.pointerKey) }
+            }
+        }
+    }
+
+    var keepsJavaScriptState: Bool { true }
+
+    /// One more session beside the pointer's REPL channel, which stays open
+    /// for the reads the trackpad page makes through it.
+    func openPointerStream(
+        command: String,
+        onLine: @escaping @Sendable (String) -> Void,
+        onClose: @escaping @Sendable () -> Void
+    ) -> PointerStreaming? {
+        stateLock.lock()
+        let conn = connection
+        stateLock.unlock()
+        guard let conn else { return nil }
+        return PointerStreamChannel.open(on: conn, command: command, onLine: onLine, onClose: onClose)
+    }
+
+    private static let pointerKey = "pointer"
+
+    /// Room for `RemotePointer`'s pipeline, so its commands never wait in the
+    /// executor's queue.
+    static let pointerCommandsInFlight = 4
 
     init() {
         self.group = MultiThreadedEventLoopGroup(numberOfThreads: 1)
@@ -183,6 +241,7 @@ class SSHClient: SSHClientProtocol, @unchecked Sendable {
     private func physicalKey(for logicalKey: String) -> String {
         if logicalKey == "system" { return "system" }
         if logicalKey == "heartbeat" { return "heartbeat" }
+        if logicalKey == Self.pointerKey { return Self.pointerKey }
         return "app-0"
     }
 }
