@@ -16,19 +16,19 @@ struct WhatsNewView: View {
 
     private let newFeatures = [
         WhatsNewFeature(
-            icon: "hare.fill",
-            title: "Open Directly To Control View",
-            description: Text("Set “Open on launch” by swiping on a recent connection. Or, press & hold the app icon when opening Control.")
+            icon: "rectangle.and.hand.point.up.left.filled",
+            title: "Trackpad Controls",
+            description: Text("Click. Click. Drag. Scroll. Control your cursor from your phone.")
         ),
         WhatsNewFeature(
-            icon: "keyboard",
-            title: "Use Your Full Device Keyboard",
-            description: Text("Adds a new key control that lets you open this device’s keyboard.")
+            icon: "rectangle.split.2x1.fill",
+            title: "iPhone Duo Support",
+            description: Text("Better late than never!")
         ),
         WhatsNewFeature(
-            icon: "square.grid.3x3.fill",
-            title: "Pick Your Own Keyboard Icons",
-            description: Text("Give custom keyboard shortcuts their own icons.")
+            icon: "info.circle.text.page.fill",
+            title: "macOS 27.3+ Permissions Guidance",
+            description: Text("Some controls require advanced permissions on recent versions of macOS. Control will help you make an informed choice.")
         ),
     ]
 
@@ -40,18 +40,19 @@ struct WhatsNewView: View {
                     VStack(spacing: 16) {
                         // Header
                         VStack(spacing: 8) {
-                            Image(systemName: "app.gift.fill")
+                            Image(systemName: "hand.rays.fill")
                                 .font(.system(size: 36))
-                                .foregroundStyle(.tint)
+                                .symbolRenderingMode(.palette)
+                                .foregroundStyle(.secondary, .tint)
                                 .padding(.top, 20)
-                                .multiblur([(10, 0.65), (100, 0.5)])
+                                .multiblur([(30, 0.85),(100, 0.55),(200, 0.6)])
                                 .accessibilityHidden(true)
                             VStack(spacing: 6) {
                                 Text("What’s New")
                                     .font(.title)
                                     .fontWeight(.bold)
                                     .accessibilityAddTraits(.isHeader)
-                                Text("Do more, more quickly.")
+                                Text("Control, at your fingertips.")
                                     .font(.title3)
                                     .foregroundStyle(.secondary)
                                     .multilineTextAlignment(.center)
@@ -67,12 +68,6 @@ struct WhatsNewView: View {
                                 FeatureCard(feature: feature)
                             }
                             VStack(spacing: 10){
-                                (Text("Set and customize keys in preferences or using the ")
-                                 + Text(Image(systemName: "gearshape.fill")).foregroundStyle(.tint)
-                                 + Text(" above Keyboard controls."))
-                                // Names the gear as VoiceOver announces the button itself.
-                                .accessibilityLabel("Set and customize keys in preferences or using the 'Customize Keyboard Controls' button above keyboard controls.")
-
                                 (Text("Thanks to all who provided feedback. ") + Text(Image(systemName: "heart.fill").symbolRenderingMode(.multicolor)))
                                     .accessibilityLabel("Thanks to all who provided feedback.")
                             }
@@ -83,7 +78,7 @@ struct WhatsNewView: View {
                             Text("VERSION 2.2.0")
                                 .font(.footnote)
                                 .tracking(1)
-                                .foregroundStyle(.tertiary)
+                                .foregroundStyle(.secondary)
                         }
                         .padding(.horizontal)
                     }
@@ -130,6 +125,7 @@ struct WhatsNewView: View {
         .presentationBackground(.black)
         .themeTint(preferences.tintColorValue)
     }
+    
 
     private var continueLabel: some View {
         HStack {
@@ -150,13 +146,12 @@ struct FeatureCard: View {
         HStack(alignment: .top, spacing: 16) {
             ZStack {
                 Circle()
-                    .fill(.tint.opacity(0.15))
+                    .fill(.tint.opacity(0.1))
                     .frame(width: 44, height: 44)
 
                 Image(systemName: feature.icon)
                     .font(.system(size: 20, weight: .medium))
                     .foregroundStyle(.tint)
-                    .multiblur([(10, 0.25), (50, 0.35)])
             }
             .accessibilityHidden(true)
 
@@ -190,3 +185,5 @@ struct WhatsNewFeature: Identifiable {
 #Preview {
     WhatsNewView(onDismiss: {})
 }
+
+

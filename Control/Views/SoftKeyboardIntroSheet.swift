@@ -28,7 +28,7 @@ struct SoftKeyboardIntroSheet: View {
                 point(
                     "text.bubble",
                     title: "Autocorrect changes won’t be visible within Control.",
-                    detail: "Control shows preview bubble of what you’ve typed, but that won’t reflect any changes your Mac makes."
+                    detail: "Control shows preview of what you type, but that doesn't reflect any changes your Mac makes."
                 )
             }
         }
