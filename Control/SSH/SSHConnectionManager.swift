@@ -12,6 +12,9 @@ class SSHConnectionManager: ObservableObject, SSHClientProtocol {
     /// `connect()` before any command is dispatched, and only read thereafter.
     private nonisolated(unsafe) var sshClient: SSHClientProtocol
     private var currentCredentials: Credentials?
+    /// Counts connects, so a late report from an earlier connection can't act
+    /// on the one that replaced it.
+    private var connectionSerial: UInt64 = 0
     /// The connected Mac's macOS version, once it has answered. Kept across a
     /// reconnect to the same Mac so screens that depend on it don't flicker.
     @Published private(set) var macOSVersion: MacOSVersion?
@@ -333,6 +336,15 @@ class SSHConnectionManager: ObservableObject, SSHClientProtocol {
         // over the user's persisted preference.
         let method = sessionMethodOverride ?? UserPreferences.shared.connectionMethod
         sshClient = transportFactory(method)
+        connectionSerial &+= 1
+        let serial = connectionSerial
+        sshClient.setConnectionClosedHandler { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, self.connectionSerial == serial else { return }
+                connectionLog("🚨 The connection was closed from the other end")
+                self.handleConnectionLost(because: SSHError.channelError("Connection lost"))
+            }
+        }
         activeConnectionMethod = method
         connectionEverResponded = false
         connectionLog("Transport: \(method.displayName)\(sessionMethodOverride != nil ? " (auto)" : "")")
@@ -666,7 +678,7 @@ class SSHConnectionManager: ObservableObject, SSHClientProtocol {
         let stream = client.openPointerStream(
             command: command,
             onLine: { [weak self] line in
-                self?.notePointerStreamResponded()
+                self?.noteSideChannelResponded()
                 onLine(line)
             },
             onClose: onClose
@@ -678,7 +690,7 @@ class SSHConnectionManager: ObservableObject, SSHClientProtocol {
         lastActivityAt = Date()
         client.executeCommandIsolated(command, description: description) { [weak self] result in
             if case .success = result {
-                self?.noteCommandResponded()
+                self?.noteOneOffResponded()
             }
             completion(result)
         }

@@ -134,14 +134,29 @@ extension SSHConnectionManager {
         }
     }
 
-    /// A line from the pointer stream. The stream has a channel of its own, so
-    /// it can work on a Mac whose interactive channels don't: it shows a
-    /// connection that has already answered is still alive, but mustn't hold
-    /// off the Compatibility fallback on one that never has.
-    nonisolated func notePointerStreamResponded() {
+    /// A reply that came by a channel of its own, apart from the interactive
+    /// ones Fast runs its commands on: a line from the pointer stream, or a
+    /// one-off command. Those can work on a Mac whose interactive channels
+    /// don't, so it shows a connection that has already answered is still
+    /// alive, but mustn't hold off the Compatibility fallback on one that
+    /// never has.
+    nonisolated func noteSideChannelResponded() {
         Task { @MainActor [weak self] in
             guard let self, self.connectionEverResponded else { return }
             self.noteCommandResponded()
+        }
+    }
+
+    /// A one-off command was answered. Compatibility runs every command that
+    /// way, so there it counts as any other reply does.
+    nonisolated func noteOneOffResponded() {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            if self.activeConnectionMethod == .compatibility {
+                self.noteCommandResponded()
+            } else {
+                self.noteSideChannelResponded()
+            }
         }
     }
 

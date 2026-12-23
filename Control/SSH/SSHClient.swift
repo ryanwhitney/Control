@@ -12,6 +12,7 @@ class SSHClient: SSHClientProtocol, @unchecked Sendable {
     /// otherwise race the dictionary and can build two executors for one key.
     private let stateLock = NSLock()
     private var connection: Channel?
+    private var connectionClosedHandler: (@Sendable () -> Void)?
 
     /// Executors keyed by physical channel name (e.g. "system", "heartbeat", "app-0", "pointer")
     private var dedicatedExecutors: [String: ChannelExecutor] = [:]
@@ -202,15 +203,34 @@ class SSHClient: SSHClientProtocol, @unchecked Sendable {
                 // The gate channel proved authentication; the PTY executors
                 // open their own channels, so it isn't needed further.
                 established.session.close(promise: nil)
+                let connection = established.connection
                 self.stateLock.lock()
-                self.connection = established.connection
+                self.connection = connection
                 self.stateLock.unlock()
+                connection.closeFuture.whenComplete { [weak self] _ in
+                    self?.connectionDidClose(connection)
+                }
                 sshLog("☕︎ [\(connectionId)] SSH connection ready for channels")
                 completion(.success(established.hostKey))
             case .failure(let error):
                 completion(.failure(error))
             }
         }
+    }
+
+    func setConnectionClosedHandler(_ handler: @escaping @Sendable () -> Void) {
+        stateLock.lock()
+        connectionClosedHandler = handler
+        stateLock.unlock()
+    }
+
+    /// `disconnect()` lets go of the connection before closing it, so one
+    /// still held here was closed from the other end.
+    private func connectionDidClose(_ closed: Channel) {
+        stateLock.lock()
+        let handler = connection === closed ? connectionClosedHandler : nil
+        stateLock.unlock()
+        handler?()
     }
 
     func disconnect() {

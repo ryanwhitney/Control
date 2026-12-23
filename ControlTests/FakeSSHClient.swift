@@ -83,6 +83,17 @@ final class FakeSSHClient: SSHClientProtocol {
 
     func disconnect() {}
 
+    private var connectionClosedHandler: (@Sendable () -> Void)?
+
+    func setConnectionClosedHandler(_ handler: @escaping @Sendable () -> Void) {
+        connectionClosedHandler = handler
+    }
+
+    /// Plays the Mac or the network ending the connection.
+    func closeFromTheOtherEnd() {
+        connectionClosedHandler?()
+    }
+
     func executeCommandOnDedicatedChannel(_ channelKey: String, _ command: String, description: String?, completion: @escaping (Result<String, Error>) -> Void) {
         calls.append(Call(channelKey: channelKey, command: command, description: description))
         completion(responder(channelKey, command))

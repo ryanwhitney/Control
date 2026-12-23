@@ -10,6 +10,11 @@ protocol SSHClientProtocol {
     /// keys on. Sign-in may still fail afterwards.
     func connect(host: String, username: String, password: String, expecting expectation: HostKeyExpectation, onHostKeyAccepted: (@Sendable (SSHHostKey) -> Void)?, completion: @escaping (Result<SSHHostKey, Error>) -> Void)
     func disconnect()
+
+    /// `handler` runs, on any thread, when the connection closes without
+    /// `disconnect()` having been called: the Mac or the network ended it.
+    func setConnectionClosedHandler(_ handler: @escaping @Sendable () -> Void)
+
     /// Execute a command on a long-lived, dedicated SSH channel identified by `channelKey`.
     /// The same channel is reused for subsequent calls with the same key.
     func executeCommandOnDedicatedChannel(_ channelKey: String, _ command: String, description: String?, completion: @escaping (Result<String, Error>) -> Void)
@@ -57,6 +62,8 @@ extension SSHClientProtocol {
     func executeCommandOnDedicatedChannel(_ channelKey: String, _ command: String, completion: @escaping (Result<String, Error>) -> Void) {
         executeCommandOnDedicatedChannel(channelKey, command, description: nil, completion: completion)
     }
+
+    func setConnectionClosedHandler(_ handler: @escaping @Sendable () -> Void) {}
 
     /// Transports whose dedicated channels are already one-per-command
     /// (legacy) are inherently isolated; the streaming client overrides this.

@@ -17,6 +17,7 @@ class LegacySSHClient: SSHClientProtocol {
     private var group: EventLoopGroup
     private var connection: Channel?
     private var session: Channel?
+    private var connectionClosedHandler: (@Sendable () -> Void)?
     private let commandGate = CommandGate(maxInFlight: 5)
 
     init() {
@@ -55,8 +56,15 @@ class LegacySSHClient: SSHClientProtocol {
             switch result {
             case .success(let established):
                 // Keep the auth-gating session channel as the long-lived session.
-                self.connection = established.connection
+                let connection = established.connection
+                self.connection = connection
                 self.session = established.session
+                // `disconnect()` lets go of the connection before closing it,
+                // so one still held here was closed from the other end.
+                connection.closeFuture.whenComplete { [weak self] _ in
+                    guard let self, self.connection === connection else { return }
+                    self.connectionClosedHandler?()
+                }
                 sshLog("✓ [\(connectionId)] SSH connection fully established")
                 completion(.success(established.hostKey))
             case .failure(let error):
@@ -66,6 +74,10 @@ class LegacySSHClient: SSHClientProtocol {
     }
 
     // MARK: - SSHClientProtocol
+
+    func setConnectionClosedHandler(_ handler: @escaping @Sendable () -> Void) {
+        connectionClosedHandler = handler
+    }
 
     /// Each command opens its own channel and runs concurrently, so a bulk
     /// status refresh doesn't queue behind itself — unlike the streaming transport.
@@ -141,8 +153,9 @@ class LegacySSHClient: SSHClientProtocol {
 
         session?.close(promise: nil)
         session = nil
-        connection?.close(promise: nil)
+        let closing = connection
         connection = nil
+        closing?.close(promise: nil)
         sshLog("⚰︎ LegacySSHClient disconnected and cleaned up")
     }
 }

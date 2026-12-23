@@ -13,7 +13,7 @@ struct PointerStreamLivenessTests {
     @Test func aStreamAloneDoesNotProveFastWorks() async {
         let manager = SSHConnectionManager()
         manager.consecutiveHeartbeatFailures = 1
-        manager.notePointerStreamResponded()
+        manager.noteSideChannelResponded()
         await settle()
         #expect(!manager.connectionEverResponded)
         #expect(manager.consecutiveHeartbeatFailures == 1)
@@ -23,7 +23,7 @@ struct PointerStreamLivenessTests {
         let manager = SSHConnectionManager()
         manager.connectionEverResponded = true
         manager.consecutiveHeartbeatFailures = 1
-        manager.notePointerStreamResponded()
+        manager.noteSideChannelResponded()
         await settle()
         #expect(manager.consecutiveHeartbeatFailures == 0)
     }
