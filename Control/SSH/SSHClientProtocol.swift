@@ -24,6 +24,16 @@ protocol SSHClientProtocol {
     /// delaying anything else. Behaves the same on both transports.
     func executeCommandIsolated(_ command: String, description: String?, completion: @escaping (Result<String, Error>) -> Void)
 
+    /// Runs `command` the way Compatibility runs every command: on a channel
+    /// of its own with no terminal, ahead of anything queued. Asked on a Fast
+    /// connection, it says whether Compatibility would work there.
+    func executeCommandAsCompatibility(_ command: String, description: String?, completion: @escaping (Result<String, Error>) -> Void)
+
+    /// Runs `command` on an interactive channel opened for it and closed
+    /// after, the kind Fast runs every command on. Asked on a Compatibility
+    /// connection, it says whether Fast would work there.
+    func executeCommandOnFreshInteractiveChannel(_ command: String, completion: @escaping (Result<String, Error>) -> Void)
+
     /// True when app commands share one serial channel (streaming): callers
     /// should prefer refreshing only what's visible, since a bulk refresh would
     /// queue behind itself. False when each command gets its own channel
@@ -69,6 +79,14 @@ extension SSHClientProtocol {
     /// (legacy) are inherently isolated; the streaming client overrides this.
     func executeCommandIsolated(_ command: String, description: String?, completion: @escaping (Result<String, Error>) -> Void) {
         executeCommandOnDedicatedChannel("isolated", command, description: description, completion: completion)
+    }
+
+    func executeCommandAsCompatibility(_ command: String, description: String?, completion: @escaping (Result<String, Error>) -> Void) {
+        executeCommandIsolated(command, description: description, completion: completion)
+    }
+
+    func executeCommandOnFreshInteractiveChannel(_ command: String, completion: @escaping (Result<String, Error>) -> Void) {
+        completion(.failure(SSHError.channelNotConnected))
     }
 
     /// Streaming is the default transport and serialises app commands on one

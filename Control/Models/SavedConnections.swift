@@ -9,6 +9,7 @@ class SavedConnections: ObservableObject {
     private let saveKey = "SavedConnections"
     private let launchHostKey = "LaunchConnectionHost"
     private let hostKeyStore: HostKeyStore
+    private let modeStore: ConnectionModeStore
     private let defaults: UserDefaults
     
     struct SavedConnection: Codable, Identifiable {
@@ -35,8 +36,9 @@ class SavedConnections: ObservableObject {
         }
     }
     
-    init(hostKeyStore: HostKeyStore = .shared, defaults: UserDefaults = .standard) {
+    init(hostKeyStore: HostKeyStore = .shared, modeStore: ConnectionModeStore = .shared, defaults: UserDefaults = .standard) {
         self.hostKeyStore = hostKeyStore
+        self.modeStore = modeStore
         self.defaults = defaults
         load()
         launchHost = defaults.string(forKey: launchHostKey)
@@ -227,10 +229,12 @@ class SavedConnections: ObservableObject {
         setOpensOnLaunch(false, for: hostname)
         // Spellings of one hostname share a host key record, so it goes only
         // with the last of them. Forgetting it sooner would leave the other
-        // row's saved password free to go to whatever answers next.
+        // row's saved password free to go to whatever answers next. They
+        // share a mode the same way.
         let name = HostKeyStore.normalize(hostname)
         if !items.contains(where: { HostKeyStore.normalize($0.hostname) == name }) {
             hostKeyStore.forget(host: hostname)
+            modeStore.forget(host: hostname)
         }
     }
 

@@ -8,20 +8,6 @@ struct PreferencesView: View {
         NavigationStack {
             List {
                 Section {
-                    Picker("Control Mode", selection: $preferences.connectionMethod) {
-                        ForEach(ConnectionMethod.allCases) { method in
-                            Text(method.displayName).tag(method)
-                        }
-                    }
-                    .pickerStyle(.menu)
-                    .onChange(of: preferences.connectionMethod) { _, _ in
-                        // An explicit choice supersedes any transient auto-fallback.
-                        SSHConnectionManager.shared.userDidChooseConnectionMethod()
-                    }
-                } footer: {
-                    Text("Configures how commands are sent to your Mac. Fast may be less stable. If controls become less reliable, try Compatibility.")
-                }
-                Section {
                     PreferencesRow(
                         destination: ThemePreferenceView(),
                         iconName: "paintbrush.fill",

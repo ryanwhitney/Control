@@ -104,10 +104,7 @@ class SSHClient: SSHClientProtocol, @unchecked Sendable {
     /// its own throwaway exec channel, so one blocking (e.g. on a permission
     /// dialog) can't stall the serialized app channel or other isolated commands.
     func executeCommandIsolated(_ command: String, description: String?, completion: @escaping (Result<String, Error>) -> Void) {
-        stateLock.lock()
-        let conn = connection
-        stateLock.unlock()
-        guard let conn else {
+        guard let conn = currentConnection else {
             completion(.failure(SSHError.channelNotConnected))
             return
         }
@@ -117,6 +114,28 @@ class SSHClient: SSHClientProtocol, @unchecked Sendable {
                 completion(result)
             }
         }
+    }
+
+    func executeCommandAsCompatibility(_ command: String, description: String?, completion: @escaping (Result<String, Error>) -> Void) {
+        guard let conn = currentConnection else {
+            completion(.failure(SSHError.channelNotConnected))
+            return
+        }
+        EphemeralCommandChannel.run(command, on: conn, description: description, completion: completion)
+    }
+
+    func executeCommandOnFreshInteractiveChannel(_ command: String, completion: @escaping (Result<String, Error>) -> Void) {
+        guard let conn = currentConnection else {
+            completion(.failure(SSHError.channelNotConnected))
+            return
+        }
+        InteractiveChannelProbe.run(command, on: conn, completion: completion)
+    }
+
+    private var currentConnection: Channel? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return connection
     }
 
     /// The pointer's own interpreter: 0.1 ms per event, against ~36 ms for a
@@ -152,10 +171,7 @@ class SSHClient: SSHClientProtocol, @unchecked Sendable {
         onLine: @escaping @Sendable (String) -> Void,
         onClose: @escaping @Sendable () -> Void
     ) -> PointerStreaming? {
-        stateLock.lock()
-        let conn = connection
-        stateLock.unlock()
-        guard let conn else { return nil }
+        guard let conn = currentConnection else { return nil }
         return PointerStreamChannel.open(on: conn, command: command, onLine: onLine, onClose: onClose)
     }
 

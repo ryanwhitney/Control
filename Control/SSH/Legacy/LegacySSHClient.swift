@@ -5,8 +5,8 @@ import NIOPosix
 
 /// **Compatibility transport.** Opens a fresh SSH channel and runs one
 /// `osascript` per command — no PTY, no persistent interpreter, no sentinels.
-/// Selectable in Preferences (and used as an auto-fallback) for Macs where the
-/// streaming transport misbehaves.
+/// Used for a Mac with Compatibility mode on: by the user's choice, or
+/// because Fast went unanswered there.
 ///
 /// Conforms to `SSHClientProtocol` by ignoring `channelKey` and bash-wrapping the
 /// raw AppleScript (`AppController` sends the same raw scripts to both transports;
@@ -108,6 +108,18 @@ class LegacySSHClient: SSHClientProtocol {
                 completion(result)
             }
         }
+    }
+
+    func executeCommandAsCompatibility(_ command: String, description: String?, completion: @escaping (Result<String, Error>) -> Void) {
+        runOnEphemeralChannel(command, description: description, completion: completion)
+    }
+
+    func executeCommandOnFreshInteractiveChannel(_ command: String, completion: @escaping (Result<String, Error>) -> Void) {
+        guard let connection else {
+            completion(.failure(SSHError.channelNotConnected))
+            return
+        }
+        InteractiveChannelProbe.run(command, on: connection, completion: completion)
     }
 
     /// A fresh `osascript -l JavaScript` per call, through the same gate as

@@ -87,12 +87,14 @@ struct LiveIntegrationTests {
         }
         let host = LiveEnvironment.value("VC_LIVE_HOST") ?? "127.0.0.1"
 
-        // The manager picks its transport from preferences on connect.
-        let previousMethod = UserPreferences.shared.connectionMethod
-        UserPreferences.shared.connectionMethod = transport == .streaming ? .streaming : .compatibility
-        defer { UserPreferences.shared.connectionMethod = previousMethod }
+        // The manager picks its transport from the Mac's saved mode on connect.
+        let suiteName = "LiveIntegrationTests-\(UUID().uuidString)"
+        defer { UserDefaults.standard.removePersistentDomain(forName: suiteName) }
+        let modes = ConnectionModeStore(defaults: UserDefaults(suiteName: suiteName)!)
+        modes.setUsesCompatibility(transport == .compatibility, byUserFor: host)
 
         let manager = SSHConnectionManager()
+        manager.modeStore = modes
         try await manager.connect(host: host, username: user, password: pass)
         manager.startHeartbeat()
         defer {

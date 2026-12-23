@@ -24,6 +24,21 @@ final class FakeSSHClient: SSHClientProtocol {
     /// Defaults to an empty success so unconfigured channels don't crash a test.
     var responder: (_ channelKey: String, _ command: String) -> Result<String, Error> = { _, _ in .success("") }
 
+    /// How long replies on the dedicated channels are held back. `.infinity`
+    /// never answers, as on a Mac where Fast doesn't work.
+    var replyDelay: TimeInterval = 0
+
+    /// What a command run Compatibility's way comes back with, and when. The
+    /// default answers `return "x"` with `x`, as a Mac does.
+    var oneOffResponder: (_ command: String) -> Result<String, Error> = { .success(FakeSSHClient.returned(by: $0)) }
+    var oneOffDelay: TimeInterval = 0
+    private(set) var oneOffCommands: [String] = []
+
+    /// The same for a command on a fresh interactive channel.
+    var freshChannelResponder: (_ command: String) -> Result<String, Error> = { .success(FakeSSHClient.returned(by: $0)) }
+    var freshChannelDelay: TimeInterval = 0
+    private(set) var freshChannelCommands: [String] = []
+
     /// Mirrors the transport capability that steers `AppController`'s refresh
     /// strategy; defaults to the streaming value so tests get that path.
     var serializesAppCommands: Bool = true
@@ -96,7 +111,42 @@ final class FakeSSHClient: SSHClientProtocol {
 
     func executeCommandOnDedicatedChannel(_ channelKey: String, _ command: String, description: String?, completion: @escaping (Result<String, Error>) -> Void) {
         calls.append(Call(channelKey: channelKey, command: command, description: description))
-        completion(responder(channelKey, command))
+        let result = responder(channelKey, command)
+        Self.deliver(after: replyDelay) { completion(result) }
+    }
+
+    /// A channel of its own, which `replyDelay` doesn't hold back.
+    func executeCommandIsolated(_ command: String, description: String?, completion: @escaping (Result<String, Error>) -> Void) {
+        calls.append(Call(channelKey: "isolated", command: command, description: description))
+        completion(responder("isolated", command))
+    }
+
+    func executeCommandAsCompatibility(_ command: String, description: String?, completion: @escaping (Result<String, Error>) -> Void) {
+        oneOffCommands.append(command)
+        let result = oneOffResponder(command)
+        Self.deliver(after: oneOffDelay) { completion(result) }
+    }
+
+    func executeCommandOnFreshInteractiveChannel(_ command: String, completion: @escaping (Result<String, Error>) -> Void) {
+        freshChannelCommands.append(command)
+        let result = freshChannelResponder(command)
+        Self.deliver(after: freshChannelDelay) { completion(result) }
+    }
+
+    /// At once with no delay, so the callers that rely on a reply arriving
+    /// in place still get one.
+    private static func deliver(after delay: TimeInterval, _ reply: @escaping () -> Void) {
+        if delay == 0 {
+            reply()
+        } else if delay.isFinite {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: reply)
+        }
+    }
+
+    /// The string a bare `return "…"` returns.
+    static func returned(by command: String) -> String {
+        guard command.hasPrefix("return \""), command.hasSuffix("\"") else { return "" }
+        return String(command.dropFirst(8).dropLast())
     }
 
     /// A fresh interpreter per call, recorded on the pointer channel.

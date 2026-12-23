@@ -226,6 +226,7 @@ private struct AddConnectionSheet: View {
                 password: $viewModel.password,
                 saveCredentials: $viewModel.saveCredentials,
                 opensOnLaunch: $viewModel.opensOnLaunch,
+                usesCompatibility: $viewModel.usesCompatibility,
                 onSuccess: { _, nickname in
                     viewModel.updateCredentials(
                         hostname: computer.host,
@@ -233,7 +234,8 @@ private struct AddConnectionSheet: View {
                         username: viewModel.username,
                         password: viewModel.password,
                         saveCredentials: viewModel.saveCredentials,
-                        opensOnLaunch: viewModel.opensOnLaunch
+                        opensOnLaunch: viewModel.opensOnLaunch,
+                        usesCompatibility: viewModel.usesCompatibility
                     )
                     viewModel.showingAddDialog = false
                     viewModel.selectedConnection = nil

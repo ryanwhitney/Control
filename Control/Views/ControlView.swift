@@ -444,14 +444,6 @@ struct ControlView: View, SSHConnectedView {
             updateAppControllerPlatforms()
             setupSSHConnection()
 
-            // Called when Fast connects but its stream never responds and the
-            // manager falls back to Compatibility.
-            let showNotice = $showingCompatibilityNotice
-            connectionManager.setTransportFallbackHandler {
-                showNotice.wrappedValue = true
-                connectToSSH()
-            }
-
             // Re-drives the full connect path after an involuntary drop.
             connectionManager.setReconnectHandler {
                 connectToSSH()
@@ -495,6 +487,13 @@ struct ControlView: View, SSHConnectedView {
             if !isActive {
                 viewLog("🚨 AppController became inactive - connection likely lost", view: "ControlView")
             }
+        }
+        // Owed from the moment the manager moves this Mac to Compatibility,
+        // which can be before this screen is first shown.
+        .onChange(of: connectionManager.compatibilityNoticeHost, initial: true) { _, movedHost in
+            guard let movedHost, HostKeyStore.normalize(movedHost) == HostKeyStore.normalize(host) else { return }
+            showingCompatibilityNotice = true
+            connectionManager.compatibilityNoticeHost = nil
         }
         .onReceive(connectionManager.$connectionState) { connectionState in
             viewLog("Connection state changed to \(connectionState)", view: "ControlView")
