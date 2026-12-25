@@ -1,11 +1,15 @@
+import Combine
 import Foundation
 import QuartzCore
 
 /// Streams pointer operations to the Mac's replay process (see
 /// `PointerStreamScript`) as timestamped lines, never waiting on a reply: the
 /// Mac paces them, so the phone only has to say what happened and when.
+///
+/// Observable only so a view can own one with `@StateObject`; it publishes
+/// nothing.
 @MainActor
-final class StreamingPointer {
+final class StreamingPointer: ObservableObject {
     typealias Open = (
         _ command: String,
         _ onLine: @escaping @Sendable (String) -> Void,
@@ -238,8 +242,9 @@ final class StreamingPointer {
             return
         }
         guard keepAlive == nil else { return }
-        keepAlive = Timer.scheduledTimer(withTimeInterval: Self.keepAliveInterval, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.keepAliveTick() }
+        keepAlive = Timer.scheduledTimer(withTimeInterval: Self.keepAliveInterval, repeats: true) { [weak self] timer in
+            guard let self else { return timer.invalidate() }
+            MainActor.assumeIsolated { self.keepAliveTick() }
         }
     }
 

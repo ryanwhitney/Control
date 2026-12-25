@@ -20,6 +20,8 @@ struct AuthenticationView: View {
     @Binding var saveCredentials: Bool
     /// Edit mode's "Open on launch" toggle; nil hides it.
     private let opensOnLaunch: Binding<Bool>?
+    /// Edit mode's "Compatibility Mode" toggle; nil hides it.
+    private let usesCompatibility: Binding<Bool>?
     /// Authenticate mode's reason for asking, when it isn't the usual one.
     private let note: String?
 
@@ -78,6 +80,7 @@ struct AuthenticationView: View {
          password: Binding<String>,
          saveCredentials: Binding<Bool>,
          opensOnLaunch: Binding<Bool>? = nil,
+         usesCompatibility: Binding<Bool>? = nil,
          note: String? = nil,
          onSuccess: @escaping (String, String?) -> Void,
          onCancel: @escaping () -> Void)
@@ -91,6 +94,7 @@ struct AuthenticationView: View {
         self._password = password
         self._saveCredentials = saveCredentials
         self.opensOnLaunch = opensOnLaunch
+        self.usesCompatibility = usesCompatibility
         self.note = note
         self.onSuccess = onSuccess
         self.onCancel = onCancel
@@ -213,6 +217,13 @@ struct AuthenticationView: View {
                         Text("Control will go straight to this Mac when it opens.")
                     }
                 }
+                if let usesCompatibility {
+                    Section {
+                        Toggle("Compatibility Mode", isOn: usesCompatibility)
+                    } footer: {
+                        Text("Slower, but more reliable with some Macs.")
+                    }
+                }
                 
                 Button {
                     handleSubmit()
@@ -331,6 +342,8 @@ struct AuthenticationView: View {
         username: .constant("User"),
         password: .constant("••••"),
         saveCredentials: .constant(true),
+        opensOnLaunch: .constant(false),
+        usesCompatibility: .constant(false),
         onSuccess: { _, _ in },
         onCancel: {}
     )

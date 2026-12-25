@@ -1,21 +1,5 @@
 import SwiftUI
 
-/// `streaming` is a persistent `osascript -i` over a PTY; `compatibility` is
-/// one `osascript` per command, for Macs where streaming falters or PTY is disabled.
-enum ConnectionMethod: String, CaseIterable, Identifiable {
-    case streaming
-    case compatibility
-
-    var id: String { rawValue }
-
-    var displayName: String {
-        switch self {
-        case .streaming: return "Fast"
-        case .compatibility: return "Compatibility"
-        }
-    }
-}
-
 @MainActor
 class UserPreferences: ObservableObject {
     @Published var tintColor: String {
@@ -30,13 +14,6 @@ class UserPreferences: ObservableObject {
     @Published var lastSeenWhatsNewVersion: String {
         didSet {
             UserDefaults.standard.set(lastSeenWhatsNewVersion, forKey: "lastSeenWhatsNewVersion")
-        }
-    }
-
-    /// Selected SSH transport. Applied on the next connect.
-    @Published var connectionMethod: ConnectionMethod {
-        didSet {
-            UserDefaults.standard.set(connectionMethod.rawValue, forKey: "connectionMethod")
         }
     }
 
@@ -62,7 +39,6 @@ class UserPreferences: ObservableObject {
     private init() {
         self.tintColor = UserDefaults.standard.string(forKey: "appTintColor") ?? "green"
         self.lastSeenWhatsNewVersion = UserDefaults.standard.string(forKey: "lastSeenWhatsNewVersion") ?? ""
-        self.connectionMethod = ConnectionMethod(rawValue: UserDefaults.standard.string(forKey: "connectionMethod") ?? "") ?? .streaming
         self.hasSeenKeyboardHintManageApps = UserDefaults.standard.bool(forKey: "hasSeenKeyboardHintManageApps")
         self.hasSeenKeyboardHintChooseApps = UserDefaults.standard.bool(forKey: "hasSeenKeyboardHintChooseApps")
         self.hasSeenSoftKeyboardIntro = UserDefaults.standard.bool(forKey: "hasSeenSoftKeyboardIntro")
@@ -87,7 +63,7 @@ class UserPreferences: ObservableObject {
     }
     
     /// Bump to show the What's New screen again.
-    private let whatsNewContentVersion = "2.2.0"
+    private let whatsNewContentVersion = "2.3.0"
 
     var shouldShowWhatsNew: Bool {
         return lastSeenWhatsNewVersion != whatsNewContentVersion

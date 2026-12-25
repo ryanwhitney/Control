@@ -3,8 +3,7 @@ import Foundation
 // MARK: - Heartbeat
 /// Adaptive heartbeat: pings on a dedicated channel, speeding up right after
 /// user activity and backing off when idle. Failures drive the
-/// recovering → connected/lost transitions (and the one-shot streaming →
-/// Compatibility auto-fallback).
+/// recovering → connected/lost transitions.
 extension SSHConnectionManager {
 
     func startHeartbeat() {
@@ -16,6 +15,13 @@ extension SSHConnectionManager {
         // connections get dropped. The `.active` handler starts it on return.
         guard lastScenePhaseChange?.to != .background else {
             connectionLog("♡ Skipping heartbeat start while app is backgrounded")
+            return
+        }
+        // A screen asks for this once its first refresh is done, and the
+        // connection may have been replaced meanwhile. Pings sent while the
+        // new one is still being made would all fail, and count against it.
+        guard connectionState == .connected else {
+            connectionLog("♡ Skipping heartbeat start while not connected")
             return
         }
         stopHeartbeat()
@@ -96,8 +102,6 @@ extension SSHConnectionManager {
 
     private func handleHeartbeatSuccess(rtt: TimeInterval, id: String) {
         consecutiveHeartbeatFailures = 0
-        // A real reply landed → this connection's transport works; a later drop is
-        // a genuine disconnect, not a streaming-layer failure to auto-fall-back.
         connectionEverResponded = true
         // A stable heartbeat means any reconnect that got us here has settled;
         // clear the flap budget so future drops get a fresh set of retries.
@@ -112,40 +116,62 @@ extension SSHConnectionManager {
     }
 
     /// A command round-tripped successfully on the current connection. That's
-    /// liveness evidence equal to a heartbeat echo: it feeds the transport
-    /// canary (so a busy Mac starving ping echoes while serving commands never
-    /// triggers the Fast→Compatibility fallback) and credits any in-progress
+    /// liveness evidence equal to a heartbeat echo: it shows the transport
+    /// works (so a busy Mac starving ping echoes while serving commands is
+    /// never taken for one where Fast doesn't) and credits any in-progress
     /// recovery, the same way `handleHeartbeatSuccess` does. Nonisolated so
     /// transport-thread completion callbacks can call it directly.
     nonisolated func noteCommandResponded() {
         Task { @MainActor [weak self] in
-            guard let self else { return }
-            self.connectionEverResponded = true
-            self.consecutiveReconnects = 0
-            if self.consecutiveHeartbeatFailures > 0 {
-                self.consecutiveHeartbeatFailures = 0
-                self.recoveryDeadline = nil
-                connectionLog("♡ Command reply while heartbeat lagging — counting as liveness")
-            }
-            if self.connectionState == .recovering {
-                self.connectionState = .connected
-                connectionLog("✅ Recovery confirmed by command reply")
-            }
+            self?.creditCommandReply()
         }
     }
 
-    /// A line from the pointer stream. The stream has a channel of its own, so
-    /// it can work on a Mac whose interactive channels don't: it shows a
-    /// connection that has already answered is still alive, but mustn't hold
-    /// off the Compatibility fallback on one that never has.
-    nonisolated func notePointerStreamResponded() {
+    func creditCommandReply() {
+        connectionEverResponded = true
+        consecutiveReconnects = 0
+        if consecutiveHeartbeatFailures > 0 {
+            consecutiveHeartbeatFailures = 0
+            recoveryDeadline = nil
+            connectionLog("♡ Command reply while heartbeat lagging — counting as liveness")
+        }
+        if connectionState == .recovering {
+            connectionState = .connected
+            connectionLog("✅ Recovery confirmed by command reply")
+        }
+    }
+
+    /// A reply that came by a channel of its own, apart from the interactive
+    /// ones Fast runs its commands on: a line from the pointer stream, or a
+    /// one-off command. Those can work on a Mac whose interactive channels
+    /// don't, so it shows a connection that has already answered is still
+    /// alive, but says nothing for one that never has.
+    nonisolated func noteSideChannelResponded() {
         Task { @MainActor [weak self] in
             guard let self, self.connectionEverResponded else { return }
-            self.noteCommandResponded()
+            self.creditCommandReply()
+        }
+    }
+
+    /// A one-off command was answered. Compatibility runs every command that
+    /// way, so there it counts as any other reply does.
+    nonisolated func noteOneOffResponded() {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            if self.activeConnectionMethod == .compatibility || self.connectionEverResponded {
+                self.creditCommandReply()
+            }
         }
     }
 
     private func handleHeartbeatFailure(reason: String) {
+        // Silence on a Fast connection that has never answered is the check's
+        // to judge: it can tell a Mac where Fast doesn't work from a lost
+        // connection, which this can't.
+        guard !isCheckingFast else {
+            connectionLog("♡ Heartbeat unanswered while Fast is being checked: \(reason)")
+            return
+        }
         consecutiveHeartbeatFailures += 1
         connectionLog("⚠️ Heartbeat failure (#\(consecutiveHeartbeatFailures)): \(reason)")
         if consecutiveHeartbeatFailures == 1 {
@@ -160,9 +186,7 @@ extension SSHConnectionManager {
             let shouldDrop = consecutiveHeartbeatFailures >= maxHeartbeatFailures && (recoveryDeadline.map { Date() >= $0 } ?? false)
             if shouldDrop {
                 connectionLog("🚨 Recovery failed – treating as connection loss")
-                // Allow the streaming→Compatibility auto-fallback here: this is the
-                // precise "connected but never heard back" signal it keys off.
-                handleConnectionLost(allowTransportFallback: true)
+                handleConnectionLost()
                 stopHeartbeat()
             }
         }

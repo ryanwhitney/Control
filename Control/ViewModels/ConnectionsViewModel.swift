@@ -11,6 +11,11 @@ class ConnectionsViewModel: ObservableObject {
     @Published var saveCredentials = false
     /// The edit sheet's "Open on launch" toggle.
     @Published var opensOnLaunch = false
+    /// The Edit dialog's Compatibility Mode toggle.
+    @Published var usesCompatibility = false
+    /// Saving writes the mode only if the toggle was moved, so it can't
+    /// record as the user's choice a mode Control picked.
+    private var usedCompatibilityWhenEditBegan = false
     @Published var isAuthenticating = false {
         didSet {
             // An accepted identity change waits on this prompt. Any way the
@@ -69,6 +74,7 @@ class ConnectionsViewModel: ObservableObject {
     let savedConnections: SavedConnections
     private let connectionManager: SSHConnectionManager
     private let hostKeyStore: HostKeyStore
+    private let modeStore: ConnectionModeStore
     private let preferences = UserPreferences.shared
     private let networkScanner = NetworkScanner()
     private var cancellables = Set<AnyCancellable>()
@@ -87,13 +93,15 @@ class ConnectionsViewModel: ObservableObject {
     init(
         connectionManager: SSHConnectionManager? = nil,
         savedConnections: SavedConnections = SavedConnections(),
-        hostKeyStore: HostKeyStore = .shared
+        hostKeyStore: HostKeyStore = .shared,
+        modeStore: ConnectionModeStore = .shared
     ) {
         // Resolved here: a default argument can't name a main-actor value.
         let connectionManager = connectionManager ?? .shared
         self.connectionManager = connectionManager
         self.savedConnections = savedConnections
         self.hostKeyStore = hostKeyStore
+        self.modeStore = modeStore
         viewLog("ConnectionsViewModel init starting", view: "ConnectionsViewModel")
 
         updateSavedComputers(savedConnections.items)
@@ -258,10 +266,12 @@ class ConnectionsViewModel: ObservableObject {
         password = existingPassword != nil ? "•••••" : ""
         saveCredentials = savedConnections.getSaveCredentialsPreference(for: computer.host)
         opensOnLaunch = savedConnections.launchHost == computer.host
+        usesCompatibility = modeStore.usesCompatibility(for: computer.host)
+        usedCompatibilityWhenEditBegan = usesCompatibility
         showingAddDialog = true
     }
 
-    func updateCredentials(hostname: String, name: String?, username: String, password: String?, saveCredentials: Bool, opensOnLaunch: Bool) {
+    func updateCredentials(hostname: String, name: String?, username: String, password: String?, saveCredentials: Bool, opensOnLaunch: Bool, usesCompatibility: Bool) {
         let passwordToSave: String?
         if saveCredentials {
             passwordToSave = password == "•••••" ? savedConnections.password(for: hostname) : password
@@ -277,6 +287,9 @@ class ConnectionsViewModel: ObservableObject {
             saveCredentials: saveCredentials
         )
         savedConnections.setOpensOnLaunch(saveCredentials && opensOnLaunch, for: hostname)
+        if usesCompatibility != usedCompatibilityWhenEditBegan {
+            modeStore.setUsesCompatibility(usesCompatibility, byUserFor: hostname)
+        }
     }
 
     // MARK: Opening a Mac directly

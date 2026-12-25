@@ -2,9 +2,10 @@ import SwiftUI
 import MultiBlur
 
 /// Why the trackpad is less smooth in Compatibility mode, from the info
-/// button its page shows there.
+/// button its page shows there, with a button to turn it off.
 struct TrackpadCompatibilityInfo: View {
     @ObservedObject private var preferences = UserPreferences.shared
+    @ObservedObject private var connectionManager = SSHConnectionManager.shared
     @Environment(\.dismiss) private var dismiss
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
@@ -24,13 +25,7 @@ struct TrackpadCompatibilityInfo: View {
                         .multilineTextAlignment(.center)
                         .accessibilityAddTraits(.isHeader)
 
-                    Text("In Compatibility mode, the pointer can move in small jumps. Fast mode moves it smoothly.")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
-                        .fixedSize(horizontal: false, vertical: true)
-
-                    Text("To switch, open Preferences from your list of Macs and set Control Mode to Fast.")
+                    Text("The pointer can move in small jumps while Compatibility mode is on.")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
@@ -40,6 +35,21 @@ struct TrackpadCompatibilityInfo: View {
                 .padding([.horizontal, .top], 24)
             }
             .scrollBounceBehavior(.basedOnSize)
+
+            Button {
+                connectionManager.useFastOnConnectedMac()
+                dismiss()
+            } label: {
+                Text("Turn Off Compatibility Mode")
+                    .padding(.vertical, 11)
+                    .frame(maxWidth: .infinity)
+                    .glassPillLabel(tint: .accentColor)
+                    .fontWeight(.bold)
+            }
+            .glassPillButtonStyle()
+            .frame(maxWidth: .infinity)
+            .padding(.horizontal, 24)
+            .padding(.top, 20)
 
             Button {
                 dismiss()
@@ -54,7 +64,7 @@ struct TrackpadCompatibilityInfo: View {
             .glassPillButtonStyle(tint: .accentColor)
             .frame(maxWidth: .infinity)
             .padding([.horizontal, .bottom], 24)
-            .padding(.top, 20)
+            .padding(.top, 10)
         }
         .themeTint(preferences.tintColorValue)
         .presentationDetents(dynamicTypeSize.isAccessibilitySize ? [.medium, .large] : [.medium])

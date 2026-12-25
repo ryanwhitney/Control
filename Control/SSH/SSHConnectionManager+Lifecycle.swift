@@ -28,6 +28,7 @@ extension SSHConnectionManager {
             if connectionState == .connected && heartbeatTask == nil {
                 startHeartbeat()
             }
+            startModeChecks()
         case .inactive:
             // No action needed, keep connection alive briefly
             break
@@ -36,6 +37,9 @@ extension SSHConnectionManager {
             // stale watchdog on foreground and flash recovery — or drop a
             // healthy connection — before the real reply gets a chance.
             stopHeartbeat()
+            // Their waits measure the Mac, and time spent suspended isn't the
+            // Mac's. `.active` starts them again from the beginning.
+            cancelModeChecks()
             startBackgroundDisconnectTimer()
         @unknown default:
             connectionLog("Unknown scene phase: \(newPhase)")

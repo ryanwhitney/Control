@@ -7,15 +7,19 @@ class SSHConnectionManager: ObservableObject, SSHClientProtocol {
     /// Set only by the manager and its extensions (+Heartbeat drives the
     /// recovering/connected transitions, hence no `private(set)`).
     @Published var connectionState: ConnectionState = .disconnected
-    /// Active SSH transport, selected per `UserPreferences.connectionMethod` on
-    /// each connect. `nonisolated(unsafe)`: it is assigned on the MainActor in
+    /// Active SSH transport, chosen on each connect by the Mac's mode in
+    /// `modeStore`. `nonisolated(unsafe)`: it is assigned on the MainActor in
     /// `connect()` before any command is dispatched, and only read thereafter.
     private nonisolated(unsafe) var sshClient: SSHClientProtocol
-    private var currentCredentials: Credentials?
+    private(set) var currentCredentials: Credentials?
+    /// Counts connects, so a late report from an earlier connection can't act
+    /// on the one that replaced it.
+    private(set) var connectionSerial: UInt64 = 0
     /// The connected Mac's macOS version, once it has answered. Kept across a
     /// reconnect to the same Mac so screens that depend on it don't flicker.
     @Published private(set) var macOSVersion: MacOSVersion?
-    private var macOSVersionHost: String?
+    /// Normalized, so another spelling of the same Mac keeps its version.
+    private(set) var macOSVersionHost: String?
     /// Non-nil once this connection has asked, so each connection asks once.
     private var macOSVersionLoad: Task<Void, Never>?
     private var connectionLostHandler: (@MainActor (Error?) -> Void)?
@@ -47,32 +51,31 @@ class SSHConnectionManager: ObservableObject, SSHClientProtocol {
     var backgroundDisconnectTimer: DispatchWorkItem?
     var lastScenePhaseChange: (from: ScenePhase, to: ScenePhase, time: Date)?
 
-    // MARK: - Streaming transport auto-fallback
-    /// Canary for the streaming transport: true once *any* real reply — a
-    /// command result or a heartbeat echo — has landed on the current
-    /// connection, distinguishing "connected but the stream never replied"
-    /// from a live connection. Command replies count because a busy Mac (Low
-    /// Power Mode, heavy AppleScript) can starve heartbeat echoes while app
-    /// commands keep succeeding; that's a slow Mac, not a broken transport.
-    /// Reset on every connect; set in `handleHeartbeatSuccess` and
-    /// `noteCommandResponded`.
+    // MARK: - Mode state (used by +FastCheck, so not private)
+    /// True once the current connection has answered on the channels its
+    /// transport runs commands on: a command result or a heartbeat echo. On
+    /// Fast those are the interactive channels, so this is the proof that
+    /// Fast works with this Mac. Command replies count because a busy Mac
+    /// (Low Power Mode, heavy AppleScript) can starve heartbeat echoes while
+    /// app commands keep succeeding. Reset on every connect.
     var connectionEverResponded = false
-    /// The transport the *current* connection was built with. Used to decide
-    /// whether an unresponsive connection is a streaming-layer failure worth
-    /// auto-falling-back (vs. a Compatibility connection, which we leave alone).
-    /// Published for the trackpad page, which says when it's in Compatibility.
+    /// The transport the current connection was built with. Published for the
+    /// trackpad page, which says when it's in Compatibility.
     @Published private(set) var activeConnectionMethod: ConnectionMethod?
-    /// Transient, non-persisted transport override applied on the next connect.
-    /// Set when we auto-fall-back to Compatibility for a Mac whose Fast/streaming
-    /// layer is broken; lasts the app session unless the user makes an explicit
-    /// choice in Settings. The persisted default stays in `UserPreferences`.
-    private var sessionMethodOverride: ConnectionMethod?
-    /// One auto-fallback per app session, so a genuinely dead Mac (or a real
-    /// network drop) can't ping-pong transports or re-show the notice.
-    private var hasAutoFallenBackToCompatibility = false
-    /// Invoked on the MainActor when we auto-switch to Compatibility, so the
-    /// active view can show the notice and re-drive the connection.
-    private var transportFallbackHandler: (@MainActor () -> Void)?
+    /// Which Macs use Compatibility. Replaceable so tests don't touch the
+    /// real one.
+    var modeStore: ConnectionModeStore = .shared
+    /// A Mac just moved to Compatibility because Fast went unanswered, until
+    /// its control screen has said so.
+    @Published var compatibilityNoticeHost: String?
+    var fastCheckTiming = FastCheckTiming()
+    /// Decides whether Fast works on the current connection; see +FastCheck.
+    var fastCheck: Task<Void, Never>?
+    /// Tries Fast again from a Compatibility connection; see +FastCheck.
+    var fastTest: Task<Void, Never>?
+    var hasTestedFastOnThisConnection = false
+    /// Part of what a Mac's move to Compatibility is judged under.
+    var appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? ""
 
     // MARK: - Reconnect controller
     /// Re-drives a full connect (the view's connect path, so heartbeat + state
@@ -158,31 +161,18 @@ class SSHConnectionManager: ObservableObject, SSHClientProtocol {
         self.connectionLostHandler = handler
     }
 
-    func setTransportFallbackHandler(_ handler: @escaping @MainActor () -> Void) {
-        self.transportFallbackHandler = handler
-    }
-
     /// Registered by the active view to re-drive its full connect path when the
     /// manager decides to auto-reconnect after an involuntary loss.
     func setReconnectHandler(_ handler: @escaping @MainActor () -> Void) {
         self.reconnectHandler = handler
     }
 
-    /// Called by the registering view when it leaves the screen. The handlers
-    /// capture that view's host/credentials, so leaving them registered would
+    /// Called by the registering view when it leaves the screen. The handler
+    /// captures that view's host/credentials, so leaving it registered would
     /// let a loss during a *later* connection (possibly to a different Mac)
     /// silently re-drive the dismissed view's connect path.
     func clearViewHandlers() {
         self.reconnectHandler = nil
-        self.transportFallbackHandler = nil
-    }
-
-    /// The user made an explicit connection-method choice in Settings; that choice
-    /// supersedes any transient auto-fallback and re-arms the one-shot fallback so
-    /// a fresh Fast attempt can auto-heal again if it too proves broken.
-    func userDidChooseConnectionMethod() {
-        sessionMethodOverride = nil
-        hasAutoFallenBackToCompatibility = false
     }
     
     nonisolated var client: SSHClientProtocol {
@@ -244,7 +234,7 @@ class SSHConnectionManager: ObservableObject, SSHClientProtocol {
         }
     }
     
-    func handleConnectionLost(because error: Error? = nil, allowTransportFallback: Bool = false) {
+    func handleConnectionLost(because error: Error? = nil) {
         Task { @MainActor in
             // Only a live/recovering connection can be "lost". A loss that arrives
             // mid-(re)connect (state .connecting/.failed) is owned by the connect
@@ -253,29 +243,9 @@ class SSHConnectionManager: ObservableObject, SSHClientProtocol {
             guard connectionState == .connected || connectionState == .recovering else { return }
             guard !reconnectPending else { return }
 
-            // Streaming-transport canary: we reached `.connected` but not one
-            // reply of any kind (command result or heartbeat echo) ever landed →
-            // the Fast/streaming layer is broken, not the network or permissions
-            // (which would fail Compatibility too). Auto-switch to Compatibility
-            // once and let the active view re-drive + show the notice, rather
-            // than dead-ending on a "Connection Lost".
-            if allowTransportFallback,
-               activeConnectionMethod == .streaming,
-               !connectionEverResponded,
-               !hasAutoFallenBackToCompatibility,
-               currentCredentials != nil,
-               let fallback = transportFallbackHandler {
-                connectionLog("🩹 Fast transport unresponsive on this Mac – auto-switching to Compatibility")
-                hasAutoFallenBackToCompatibility = true
-                sessionMethodOverride = .compatibility
-                self.connectionState = .disconnected
-                self.sshClient.disconnect()
-                self.stopHeartbeat()
-                fallback()
-                return
-            }
-
             connectionLog("🚨 Connection lost...")
+            // A lost connection says nothing about which mode suits the Mac.
+            self.cancelModeChecks()
             self.sshClient.disconnect()
             self.stopHeartbeat()
 
@@ -328,20 +298,33 @@ class SSHConnectionManager: ObservableObject, SSHClientProtocol {
         // Always clean up first to prevent state corruption
         await cleanupExistingConnection()
 
-        // Select the transport for this connect: a transient auto-fallback
-        // override (set when Fast proved broken on some Mac this session) wins
-        // over the user's persisted preference.
-        let method = sessionMethodOverride ?? UserPreferences.shared.connectionMethod
+        let modes = modeStore
+        // Recording an approved key forgets the mode, so this connection has to
+        // start where the Mac will then be.
+        let method = approved == nil ? modes.method(for: host) : .streaming
         sshClient = transportFactory(method)
+        connectionSerial &+= 1
+        let serial = connectionSerial
+        sshClient.setConnectionClosedHandler { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, self.connectionSerial == serial else { return }
+                connectionLog("🚨 The connection was closed from the other end")
+                self.handleConnectionLost(because: SSHError.channelError("Connection lost"))
+            }
+        }
         activeConnectionMethod = method
         connectionEverResponded = false
-        connectionLog("Transport: \(method.displayName)\(sessionMethodOverride != nil ? " (auto)" : "")")
+        hasTestedFastOnThisConnection = false
+        if let owed = compatibilityNoticeHost, HostKeyStore.normalize(owed) != HostKeyStore.normalize(host) {
+            compatibilityNoticeHost = nil
+        }
+        connectionLog("Transport: \(method.displayName)")
 
         connectionState = .connecting
         reconnectPending = false   // a connect attempt is now the active recovery
         macOSVersionLoad?.cancel()
         macOSVersionLoad = nil
-        if macOSVersionHost != host {
+        if macOSVersionHost != HostKeyStore.normalize(host) {
             macOSVersion = nil
             macOSVersionHost = nil
         }
@@ -352,7 +335,14 @@ class SSHConnectionManager: ObservableObject, SSHClientProtocol {
         let window = AcceptanceWindow()
         let recordApproved: (@Sendable (SSHHostKey) -> Void)?
         if approved != nil {
-            recordApproved = { key in window.ifOpen { store.replace(with: key, for: host) } }
+            recordApproved = { key in
+                window.ifOpen {
+                    store.replace(with: key, for: host)
+                    // A new key is a different Mac, or this one set up again:
+                    // what was learned about the old one doesn't carry over.
+                    modes.forget(host: host)
+                }
+            }
         } else {
             recordApproved = nil
         }
@@ -381,6 +371,7 @@ class SSHConnectionManager: ObservableObject, SSHClientProtocol {
                         self.connectionState = .connected
                         self.consecutiveHeartbeatFailures = 0
                         self.recoveryDeadline = nil
+                        self.startModeChecks()
                         continuation.resume(returning: hostKey)
                     case .failure(let error):
                         connectionLog("❌ [\(connectionId)] Connection failed: \(error)")
@@ -407,7 +398,7 @@ class SSHConnectionManager: ObservableObject, SSHClientProtocol {
         // disconnect() defers its state reset to a queued task, which would run
         // *after* connect() sets `.connecting`/`currentCredentials` and clobber
         // them mid-connect — leaving a connected manager with no credentials
-        // (breaking shouldReconnect's reuse check and the transport fallback).
+        // (breaking shouldReconnect's reuse check).
         disconnectNow()
         if wasLive {
             try? await Task.sleep(nanoseconds: 200_000_000) // 0.2 seconds
@@ -438,6 +429,30 @@ class SSHConnectionManager: ObservableObject, SSHClientProtocol {
         cancelBackgroundDisconnect()
         endBackgroundTask()
         stopHeartbeat()
+        cancelModeChecks()
+    }
+
+    /// Drops the connection and makes it again, for a Mac whose mode has just
+    /// changed. The screen showing re-drives its own connect path if it
+    /// registered one, so its refresh and heartbeat run on the new
+    /// connection; on any other screen the manager connects by itself.
+    func reconnectForModeChange() {
+        guard let credentials = currentCredentials else { return }
+        cancelModeChecks()
+        connectionState = .disconnected
+        sshClient.disconnect()
+        stopHeartbeat()
+        if let reconnect = reconnectHandler {
+            reconnect()
+        } else {
+            handleConnection(
+                host: credentials.host,
+                username: credentials.username,
+                password: credentials.password,
+                onSuccess: { [weak self] in self?.loadMacOSVersionIfNeeded() },
+                onError: { [weak self] error in self?.connectionLostHandler?(error) }
+            )
+        }
     }
     
     deinit {
@@ -451,11 +466,13 @@ class SSHConnectionManager: ObservableObject, SSHClientProtocol {
             return true 
         }
         
-        // Check if we're already connected with the same credentials
+        // Reused only if it is to the same Mac, with the same login, in the
+        // mode that Mac is set to.
         if let existing = currentCredentials,
            existing.host == host,
            existing.username == username,
-           existing.password == password {
+           existing.password == password,
+           activeConnectionMethod == modeStore.method(for: host) {
             connectionLog("✓ Using existing connection")
             return false
         }
@@ -596,7 +613,8 @@ class SSHConnectionManager: ObservableObject, SSHClientProtocol {
                     guard !Task.isCancelled else { return }
                     connectionLog("Mac is running macOS \(version.major).\(version.minor)")
                     self.macOSVersion = version
-                    self.macOSVersionHost = host
+                    self.macOSVersionHost = HostKeyStore.normalize(host)
+                    self.startFastTestIfDue()
                     return
                 }
                 try? await Task.sleep(for: .seconds(1))
@@ -666,7 +684,7 @@ class SSHConnectionManager: ObservableObject, SSHClientProtocol {
         let stream = client.openPointerStream(
             command: command,
             onLine: { [weak self] line in
-                self?.notePointerStreamResponded()
+                self?.noteSideChannelResponded()
                 onLine(line)
             },
             onClose: onClose
@@ -678,7 +696,7 @@ class SSHConnectionManager: ObservableObject, SSHClientProtocol {
         lastActivityAt = Date()
         client.executeCommandIsolated(command, description: description) { [weak self] result in
             if case .success = result {
-                self?.noteCommandResponded()
+                self?.noteOneOffResponded()
             }
             completion(result)
         }

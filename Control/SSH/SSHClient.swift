@@ -12,6 +12,7 @@ class SSHClient: SSHClientProtocol, @unchecked Sendable {
     /// otherwise race the dictionary and can build two executors for one key.
     private let stateLock = NSLock()
     private var connection: Channel?
+    private var connectionClosedHandler: (@Sendable () -> Void)?
 
     /// Executors keyed by physical channel name (e.g. "system", "heartbeat", "app-0", "pointer")
     private var dedicatedExecutors: [String: ChannelExecutor] = [:]
@@ -103,10 +104,7 @@ class SSHClient: SSHClientProtocol, @unchecked Sendable {
     /// its own throwaway exec channel, so one blocking (e.g. on a permission
     /// dialog) can't stall the serialized app channel or other isolated commands.
     func executeCommandIsolated(_ command: String, description: String?, completion: @escaping (Result<String, Error>) -> Void) {
-        stateLock.lock()
-        let conn = connection
-        stateLock.unlock()
-        guard let conn else {
+        guard let conn = currentConnection else {
             completion(.failure(SSHError.channelNotConnected))
             return
         }
@@ -116,6 +114,28 @@ class SSHClient: SSHClientProtocol, @unchecked Sendable {
                 completion(result)
             }
         }
+    }
+
+    func executeCommandAsCompatibility(_ command: String, description: String?, completion: @escaping (Result<String, Error>) -> Void) {
+        guard let conn = currentConnection else {
+            completion(.failure(SSHError.channelNotConnected))
+            return
+        }
+        EphemeralCommandChannel.run(command, on: conn, description: description, completion: completion)
+    }
+
+    func executeCommandOnFreshInteractiveChannel(_ command: String, completion: @escaping (Result<String, Error>) -> Void) {
+        guard let conn = currentConnection else {
+            completion(.failure(SSHError.channelNotConnected))
+            return
+        }
+        InteractiveChannelProbe.run(command, on: conn, completion: completion)
+    }
+
+    private var currentConnection: Channel? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return connection
     }
 
     /// The pointer's own interpreter: 0.1 ms per event, against ~36 ms for a
@@ -151,10 +171,7 @@ class SSHClient: SSHClientProtocol, @unchecked Sendable {
         onLine: @escaping @Sendable (String) -> Void,
         onClose: @escaping @Sendable () -> Void
     ) -> PointerStreaming? {
-        stateLock.lock()
-        let conn = connection
-        stateLock.unlock()
-        guard let conn else { return nil }
+        guard let conn = currentConnection else { return nil }
         return PointerStreamChannel.open(on: conn, command: command, onLine: onLine, onClose: onClose)
     }
 
@@ -202,15 +219,34 @@ class SSHClient: SSHClientProtocol, @unchecked Sendable {
                 // The gate channel proved authentication; the PTY executors
                 // open their own channels, so it isn't needed further.
                 established.session.close(promise: nil)
+                let connection = established.connection
                 self.stateLock.lock()
-                self.connection = established.connection
+                self.connection = connection
                 self.stateLock.unlock()
+                connection.closeFuture.whenComplete { [weak self] _ in
+                    self?.connectionDidClose(connection)
+                }
                 sshLog("☕︎ [\(connectionId)] SSH connection ready for channels")
                 completion(.success(established.hostKey))
             case .failure(let error):
                 completion(.failure(error))
             }
         }
+    }
+
+    func setConnectionClosedHandler(_ handler: @escaping @Sendable () -> Void) {
+        stateLock.lock()
+        connectionClosedHandler = handler
+        stateLock.unlock()
+    }
+
+    /// `disconnect()` lets go of the connection before closing it, so one
+    /// still held here was closed from the other end.
+    private func connectionDidClose(_ closed: Channel) {
+        stateLock.lock()
+        let handler = connection === closed ? connectionClosedHandler : nil
+        stateLock.unlock()
+        handler?()
     }
 
     func disconnect() {

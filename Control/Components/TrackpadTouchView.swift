@@ -104,7 +104,8 @@ final class TrackpadTouchView: UIView, UIGestureRecognizerDelegate {
     /// Touches on the rest of the screen: the second finger of a scroll can
     /// land well off the surface.
     private lazy var elsewhere = ElsewhereTouchRecognizer(owner: self)
-    private var pagers: [UIScrollView] = []
+    /// Weak: they are ancestors, and hold this view.
+    private let pagers = NSHashTable<UIScrollView>.weakObjects()
     private var lastMoveFed: TimeInterval = 0
     /// The surface's own shape: the view is wider, and the glows aren't.
     private let glowClip: CALayer = {
@@ -192,7 +193,7 @@ final class TrackpadTouchView: UIView, UIGestureRecognizerDelegate {
     override func didMoveToWindow() {
         super.didMoveToWindow()
         elsewhere.view?.removeGestureRecognizer(elsewhere)
-        pagers = []
+        pagers.removeAllObjects()
         guard let window else {
             cancelGesture()
             glowLink?.invalidate()
@@ -205,7 +206,7 @@ final class TrackpadTouchView: UIView, UIGestureRecognizerDelegate {
         while let view = ancestor {
             if let scrollView = view as? UIScrollView {
                 scrollView.panGestureRecognizer.require(toFail: pagerBlocker)
-                pagers.append(scrollView)
+                pagers.add(scrollView)
             }
             ancestor = view.superview
         }
@@ -214,7 +215,7 @@ final class TrackpadTouchView: UIView, UIGestureRecognizerDelegate {
     /// A finger waiting off the surface that the pager is already moving
     /// with is swiping pages, not starting a scroll.
     private var pagerIsSwiping: Bool {
-        pagers.contains { [.began, .changed].contains($0.panGestureRecognizer.state) }
+        pagers.allObjects.contains { [.began, .changed].contains($0.panGestureRecognizer.state) }
     }
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {

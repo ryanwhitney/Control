@@ -10,6 +10,11 @@ protocol SSHClientProtocol {
     /// keys on. Sign-in may still fail afterwards.
     func connect(host: String, username: String, password: String, expecting expectation: HostKeyExpectation, onHostKeyAccepted: (@Sendable (SSHHostKey) -> Void)?, completion: @escaping (Result<SSHHostKey, Error>) -> Void)
     func disconnect()
+
+    /// `handler` runs, on any thread, when the connection closes without
+    /// `disconnect()` having been called: the Mac or the network ended it.
+    func setConnectionClosedHandler(_ handler: @escaping @Sendable () -> Void)
+
     /// Execute a command on a long-lived, dedicated SSH channel identified by `channelKey`.
     /// The same channel is reused for subsequent calls with the same key.
     func executeCommandOnDedicatedChannel(_ channelKey: String, _ command: String, description: String?, completion: @escaping (Result<String, Error>) -> Void)
@@ -18,6 +23,16 @@ protocol SSHClientProtocol {
     /// other command: it can block (e.g. on a macOS permission dialog) without
     /// delaying anything else. Behaves the same on both transports.
     func executeCommandIsolated(_ command: String, description: String?, completion: @escaping (Result<String, Error>) -> Void)
+
+    /// Runs `command` the way Compatibility runs every command: on a channel
+    /// of its own with no terminal, ahead of anything queued. Asked on a Fast
+    /// connection, it says whether Compatibility would work there.
+    func executeCommandAsCompatibility(_ command: String, description: String?, completion: @escaping (Result<String, Error>) -> Void)
+
+    /// Runs `command` on an interactive channel opened for it and closed
+    /// after, the kind Fast runs every command on. Asked on a Compatibility
+    /// connection, it says whether Fast would work there.
+    func executeCommandOnFreshInteractiveChannel(_ command: String, completion: @escaping (Result<String, Error>) -> Void)
 
     /// True when app commands share one serial channel (streaming): callers
     /// should prefer refreshing only what's visible, since a bulk refresh would
@@ -58,10 +73,20 @@ extension SSHClientProtocol {
         executeCommandOnDedicatedChannel(channelKey, command, description: nil, completion: completion)
     }
 
+    func setConnectionClosedHandler(_ handler: @escaping @Sendable () -> Void) {}
+
     /// Transports whose dedicated channels are already one-per-command
     /// (legacy) are inherently isolated; the streaming client overrides this.
     func executeCommandIsolated(_ command: String, description: String?, completion: @escaping (Result<String, Error>) -> Void) {
         executeCommandOnDedicatedChannel("isolated", command, description: description, completion: completion)
+    }
+
+    func executeCommandAsCompatibility(_ command: String, description: String?, completion: @escaping (Result<String, Error>) -> Void) {
+        executeCommandIsolated(command, description: description, completion: completion)
+    }
+
+    func executeCommandOnFreshInteractiveChannel(_ command: String, completion: @escaping (Result<String, Error>) -> Void) {
+        completion(.failure(SSHError.channelNotConnected))
     }
 
     /// Streaming is the default transport and serialises app commands on one

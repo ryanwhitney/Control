@@ -45,7 +45,10 @@ final class PointerStreamChannel: PointerStreaming, @unchecked Sendable {
             }
             .flatMap { channel -> EventLoopFuture<Channel> in
                 let exec = SSHChannelRequestEvent.ExecRequest(command: command, wantReply: true)
-                return channel.triggerUserOutboundEvent(exec).map { channel }
+                return channel.triggerUserOutboundEvent(exec).map { channel }.flatMapErrorThrowing { error in
+                    channel.close(promise: nil)
+                    throw error
+                }
             }
         ready.whenFailure { error in
             sshLog("🖱️ Pointer stream failed to open: \(error)")
