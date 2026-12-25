@@ -431,6 +431,8 @@ struct PermissionsView: View, SSHConnectedView {
             return
         }
         declined = nowDeclined
+        // Nothing was granted here, so there is no success to show.
+        if enabledPlatforms.isSubset(of: nowDeclined) { onComplete(nowDeclined) }
     }
 
     /// Reads the apps the instructions are for, and closes the instructions
@@ -555,7 +557,7 @@ struct PermissionsView: View, SSHConnectedView {
     }
 
     private var allPermissionsGranted: Bool {
-        platformsInPass.allSatisfy { platformId in
+        !platformsInPass.isEmpty && platformsInPass.allSatisfy { platformId in
             permissionStates[platformId] == .granted
         }
     }

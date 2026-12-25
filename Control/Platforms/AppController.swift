@@ -506,10 +506,15 @@ class AppController: ObservableObject {
             }
 
             send(self.sshClient) { result in
-                if case .failure(let error) = result {
-                    self.noteTransportFailure(error, description: description)
+                guard case .failure(let error) = result else {
+                    continuation.resume(returning: result)
+                    return
                 }
-                continuation.resume(returning: result)
+                // The transport calls back on a thread of its own.
+                Task { @MainActor in
+                    self.noteTransportFailure(error, description: description)
+                    continuation.resume(returning: result)
+                }
             }
         }
     }

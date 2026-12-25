@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import QuartzCore
 
@@ -10,8 +11,11 @@ import QuartzCore
 /// gives the Mac a steady stream instead of one jump per round trip. Network
 /// jitter still bunches arrivals, which `StreamingPointer` evens out on the
 /// Mac's own clock: this is the sender where there's no stream.
+///
+/// Observable only so a view can own one with `@StateObject`; it publishes
+/// nothing.
 @MainActor
-final class RemotePointer {
+final class RemotePointer: ObservableObject {
     /// Hands a command to the transport before returning, so commands keep
     /// their order; the reply comes back later, on the main actor.
     typealias Run = (String, @escaping @MainActor (Result<String, Error>) -> Void) -> Void

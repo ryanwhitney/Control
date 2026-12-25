@@ -10,8 +10,8 @@ struct TrackpadControl: View {
     /// False when paged away or under a sheet: a drag in progress lets go.
     var isVisible = true
     @EnvironmentObject var controller: AppController
-    @State private var pointer = RemotePointer()
-    @State private var stream = StreamingPointer()
+    @StateObject private var pointer = RemotePointer()
+    @StateObject private var stream = StreamingPointer()
     @State private var isTouching = false
     /// As the Mac's own trackpad is set, asked each time the page shows.
     @State private var threeFingerDrags = false
@@ -183,11 +183,14 @@ private struct TrackpadSurface: UIViewRepresentable {
         if view.threeFingerDrags != threeFingerDrags { view.threeFingerDrags = threeFingerDrags }
         view.onOps = onOps
         view.onTouchingChanged = onTouchingChanged
-        // Deferred: cancelling reports back into SwiftUI state, which can't
-        // change mid-update.
+        let wasEnabled = view.observesTouchesElsewhere
         view.observesTouchesElsewhere = isEnabled
-        if !isEnabled {
-            DispatchQueue.main.async { view.cancelGesture() }
+        if wasEnabled, !isEnabled {
+            // Deferred: cancelling reports back into SwiftUI state, which
+            // can't change mid-update. The page may be back by then.
+            DispatchQueue.main.async {
+                if !view.observesTouchesElsewhere { view.cancelGesture() }
+            }
         }
     }
 
