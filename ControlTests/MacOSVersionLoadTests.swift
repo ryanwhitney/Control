@@ -63,6 +63,15 @@ struct MacOSVersionLoadTests {
         #expect(rig.versionRequests == 1)
     }
 
+    @Test func anotherSpellingOfTheSameMacKeepsTheVersion() async throws {
+        let rig = Rig()
+        try await rig.connect(to: "Mac.local")
+        _ = await rig.version()
+
+        try await rig.manager.connect(host: "mac.local.", username: "u", password: "p")
+        #expect(rig.manager.macOSVersion == MacOSVersion(major: 27, minor: 3))
+    }
+
     @Test func nothingIsAskedBeforeConnecting() async throws {
         let rig = Rig()
         rig.manager.loadMacOSVersionIfNeeded()

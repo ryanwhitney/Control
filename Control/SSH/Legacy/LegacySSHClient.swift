@@ -15,6 +15,9 @@ import NIOPosix
 /// `SSHTransportConnector` / `SSHError.classify`, so they are not redeclared here.
 class LegacySSHClient: SSHClientProtocol {
     private var group: EventLoopGroup
+    /// Guards the three below: the main thread, the event loop and the
+    /// command gate's queue all reach them.
+    private let stateLock = NSLock()
     private var connection: Channel?
     private var session: Channel?
     private var connectionClosedHandler: (@Sendable () -> Void)?
@@ -33,7 +36,7 @@ class LegacySSHClient: SSHClientProtocol {
         let connectionId = String(UUID().uuidString.prefix(8))
         sshLog("🆔 [\(connectionId)] LegacySSHClient: Starting connection process")
 
-        if connection != nil {
+        if currentConnection != nil {
             sshLog("Cleaning up existing connection before reconnecting")
             disconnect()
         }
@@ -57,13 +60,12 @@ class LegacySSHClient: SSHClientProtocol {
             case .success(let established):
                 // Keep the auth-gating session channel as the long-lived session.
                 let connection = established.connection
+                self.stateLock.lock()
                 self.connection = connection
                 self.session = established.session
-                // `disconnect()` lets go of the connection before closing it,
-                // so one still held here was closed from the other end.
+                self.stateLock.unlock()
                 connection.closeFuture.whenComplete { [weak self] _ in
-                    guard let self, self.connection === connection else { return }
-                    self.connectionClosedHandler?()
+                    self?.connectionDidClose(connection)
                 }
                 sshLog("✓ [\(connectionId)] SSH connection fully established")
                 completion(.success(established.hostKey))
@@ -76,7 +78,24 @@ class LegacySSHClient: SSHClientProtocol {
     // MARK: - SSHClientProtocol
 
     func setConnectionClosedHandler(_ handler: @escaping @Sendable () -> Void) {
+        stateLock.lock()
         connectionClosedHandler = handler
+        stateLock.unlock()
+    }
+
+    /// `disconnect()` lets go of the connection before closing it, so one
+    /// still held here was closed from the other end.
+    private func connectionDidClose(_ closed: Channel) {
+        stateLock.lock()
+        let handler = connection === closed ? connectionClosedHandler : nil
+        stateLock.unlock()
+        handler?()
+    }
+
+    private var currentConnection: Channel? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return connection
     }
 
     /// Each command opens its own channel and runs concurrently, so a bulk
@@ -115,7 +134,7 @@ class LegacySSHClient: SSHClientProtocol {
     }
 
     func executeCommandOnFreshInteractiveChannel(_ command: String, completion: @escaping (Result<String, Error>) -> Void) {
-        guard let connection else {
+        guard let connection = currentConnection else {
             completion(.failure(SSHError.channelNotConnected))
             return
         }
@@ -140,7 +159,7 @@ class LegacySSHClient: SSHClientProtocol {
     }
 
     private func runOnEphemeralChannel(_ command: String, language: ScriptLanguage = .appleScript, description: String?, completion: @escaping (Result<String, Error>) -> Void) {
-        guard let connection = connection else {
+        guard let connection = currentConnection else {
             completion(.failure(SSHError.channelNotConnected))
             return
         }
@@ -149,13 +168,19 @@ class LegacySSHClient: SSHClientProtocol {
             language: language,
             on: connection,
             description: description,
-            onConnectionLoss: { [weak self] in self?.disconnect() },
             completion: completion
         )
     }
 
     func disconnect() {
-        if let session = session {
+        stateLock.lock()
+        let session = session
+        let connection = connection
+        self.session = nil
+        self.connection = nil
+        stateLock.unlock()
+
+        if let session {
             let exitRequest = SSHChannelRequestEvent.ExecRequest(command: "exit", wantReply: false)
             _ = session.triggerUserOutboundEvent(exitRequest)
             session.pipeline.handler(type: SSHCommandHandler.self).whenSuccess { handler in
@@ -164,10 +189,7 @@ class LegacySSHClient: SSHClientProtocol {
         }
 
         session?.close(promise: nil)
-        session = nil
-        let closing = connection
-        connection = nil
-        closing?.close(promise: nil)
+        connection?.close(promise: nil)
         sshLog("⚰︎ LegacySSHClient disconnected and cleaned up")
     }
 }

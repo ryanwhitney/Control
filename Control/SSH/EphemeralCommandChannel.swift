@@ -60,7 +60,6 @@ enum EphemeralCommandChannel {
         language: ScriptLanguage = .appleScript,
         on connection: Channel,
         description: String?,
-        onConnectionLoss: (() -> Void)? = nil,
         completion: @escaping (Result<String, Error>) -> Void
     ) {
         let command = switch language {
@@ -90,7 +89,6 @@ enum EphemeralCommandChannel {
                 return channel
             }.flatMapError { error in
                 if SSHError.isConnectionLoss(error) {
-                    onConnectionLoss?()
                     return connection.eventLoop.makeFailedFuture(SSHError.channelError("Connection lost"))
                 }
                 return connection.eventLoop.makeFailedFuture(error)
@@ -123,7 +121,6 @@ enum EphemeralCommandChannel {
                 completion(.success(output))
             case .failure(let error):
                 if SSHError.isConnectionLoss(error) {
-                    onConnectionLoss?()
                     completion(.failure(SSHError.channelError("Connection lost")))
                 } else {
                     completion(.failure(error))

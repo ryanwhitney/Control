@@ -104,7 +104,9 @@ extension SSHConnectionManager {
         connectionLog("Fast check: no reply in \(timing.quietBeforeOneOff)s, trying a one-off command and a second channel")
         // A second channel, in case the first alone is stuck.
         client.executeCommandOnFreshInteractiveChannel(command, completion: answered)
-        guard let oneOff = await compatibilityReplyTime(on: client, limit: timing.oneOffLimit) else {
+        let firstOneOff = await compatibilityReplyTime(on: client, limit: timing.oneOffLimit)
+        guard !Task.isCancelled else { return false }
+        guard let oneOff = firstOneOff else {
             // The connection or the Mac, then, and Compatibility would fare
             // no better.
             connectionLog("Fast check: the one-off command wasn't answered either, so the mode stays")
@@ -117,7 +119,9 @@ extension SSHConnectionManager {
 
         // Asked again, as the connection could have gone during the wait, and
         // that silences Fast just the same.
-        guard await compatibilityReplyTime(on: client, limit: timing.oneOffLimit) != nil else {
+        let secondOneOff = await compatibilityReplyTime(on: client, limit: timing.oneOffLimit)
+        guard !Task.isCancelled else { return false }
+        guard secondOneOff != nil else {
             connectionLog("Fast check: the one-off command stopped being answered, so the mode stays")
             return false
         }
@@ -198,29 +202,31 @@ extension SSHConnectionManager {
                 finish(try? result.get())
             }
         }
+        guard !Task.isCancelled else { return nil }
         if reply?.contains(token) == true { return true }
         // Silence only counts against Fast on a connection that still answers.
         return await compatibilityReplyTime(on: client, limit: timing.oneOffLimit) == nil ? nil : false
     }
 
     private func knownMacOSVersion(of host: String) -> String? {
-        guard macOSVersionHost == host, let version = macOSVersion else { return nil }
+        guard macOSVersionHost == HostKeyStore.normalize(host), let version = macOSVersion else { return nil }
         return "\(version.major).\(version.minor).\(version.patch)"
     }
 
-    /// What `start` hands to `finish`, or nil if `seconds` pass first.
-    /// Whichever comes second is dropped.
+    /// What `start` hands to `finish`, or nil if `seconds` pass or the task is
+    /// cancelled first. Whichever comes later is dropped.
     private func firstResult<T: Sendable>(
         within seconds: TimeInterval,
         _ start: (@escaping @Sendable (T?) -> Void) -> Void
     ) async -> T? {
-        await withCheckedContinuation { (continuation: CheckedContinuation<T?, Never>) in
-            let first = FirstResult(continuation)
-            start { first.resume($0) }
-            Task {
-                try? await Task.sleep(for: .seconds(seconds))
-                first.resume(nil)
+        let first = FirstResult<T>()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                guard first.wait(continuation, for: seconds) else { return }
+                start { first.finish($0) }
             }
+        } onCancel: {
+            first.finish(nil)
         }
     }
 }
@@ -228,17 +234,36 @@ extension SSHConnectionManager {
 /// Resumes a continuation once, from whichever thread gets there first.
 private final class FirstResult<T: Sendable>: @unchecked Sendable {
     private let lock = NSLock()
+    private var isFinished = false
     private var continuation: CheckedContinuation<T?, Never>?
+    private var timeout: Task<Void, Never>?
 
-    init(_ continuation: CheckedContinuation<T?, Never>) {
+    /// False, with the continuation already resumed, if the task was
+    /// cancelled before the wait began.
+    func wait(_ continuation: CheckedContinuation<T?, Never>, for seconds: TimeInterval) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !isFinished else {
+            continuation.resume(returning: nil)
+            return false
+        }
         self.continuation = continuation
+        timeout = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(seconds))
+            self?.finish(nil)
+        }
+        return true
     }
 
-    func resume(_ value: T?) {
+    func finish(_ value: T?) {
         lock.lock()
+        isFinished = true
         let waiting = continuation
         continuation = nil
+        let timeout = timeout
+        self.timeout = nil
         lock.unlock()
+        timeout?.cancel()
         waiting?.resume(returning: value)
     }
 }

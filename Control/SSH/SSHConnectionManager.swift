@@ -18,6 +18,7 @@ class SSHConnectionManager: ObservableObject, SSHClientProtocol {
     /// The connected Mac's macOS version, once it has answered. Kept across a
     /// reconnect to the same Mac so screens that depend on it don't flicker.
     @Published private(set) var macOSVersion: MacOSVersion?
+    /// Normalized, so another spelling of the same Mac keeps its version.
     private(set) var macOSVersionHost: String?
     /// Non-nil once this connection has asked, so each connection asks once.
     private var macOSVersionLoad: Task<Void, Never>?
@@ -298,7 +299,9 @@ class SSHConnectionManager: ObservableObject, SSHClientProtocol {
         await cleanupExistingConnection()
 
         let modes = modeStore
-        let method = modes.method(for: host)
+        // Recording an approved key forgets the mode, so this connection has to
+        // start where the Mac will then be.
+        let method = approved == nil ? modes.method(for: host) : .streaming
         sshClient = transportFactory(method)
         connectionSerial &+= 1
         let serial = connectionSerial
@@ -321,7 +324,7 @@ class SSHConnectionManager: ObservableObject, SSHClientProtocol {
         reconnectPending = false   // a connect attempt is now the active recovery
         macOSVersionLoad?.cancel()
         macOSVersionLoad = nil
-        if macOSVersionHost != host {
+        if macOSVersionHost != HostKeyStore.normalize(host) {
             macOSVersion = nil
             macOSVersionHost = nil
         }
@@ -610,7 +613,7 @@ class SSHConnectionManager: ObservableObject, SSHClientProtocol {
                     guard !Task.isCancelled else { return }
                     connectionLog("Mac is running macOS \(version.major).\(version.minor)")
                     self.macOSVersion = version
-                    self.macOSVersionHost = host
+                    self.macOSVersionHost = HostKeyStore.normalize(host)
                     self.startFastTestIfDue()
                     return
                 }

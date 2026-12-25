@@ -6,7 +6,9 @@ import NIOCore
 /// channels already in use on it.
 enum InteractiveChannelProbe {
     static func run(_ command: String, on connection: Channel, completion: @escaping (Result<String, Error>) -> Void) {
-        let executor = ChannelExecutor(connection: connection, channelKey: "probe")
+        // No rebuilds: silence is an answer here, and a second shell would only
+        // be opened to be closed.
+        let executor = ChannelExecutor(connection: connection, channelKey: "probe", maxConsecutiveRebuilds: 0)
         Task {
             let result = await executor.run(command: command, description: "probe")
             await executor.close()

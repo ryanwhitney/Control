@@ -126,12 +126,12 @@ actor ChannelExecutor {
     /// Distinguishes "one wedged script" (rebuild and carry on) from "the
     /// connection is dead" (every command times out — give up).
     private var consecutiveRebuilds = 0
-    private let maxConsecutiveRebuilds = 3
+    private let maxConsecutiveRebuilds: Int
 
     /// Command watchdog duration.  AppleScript can legitimately take >2 s under load.
     private let commandTimeoutSeconds: TimeAmount = .seconds(6)
     
-    init(connection: Channel, channelKey: String, language: ScriptLanguage = .appleScript, maxInFlight: Int = 1) {
+    init(connection: Channel, channelKey: String, language: ScriptLanguage = .appleScript, maxInFlight: Int = 1, maxConsecutiveRebuilds: Int = 3) {
         self.executorId = ChannelExecutor.idCounter.withLock { next in
             let value = next
             next += 1
@@ -142,6 +142,7 @@ actor ChannelExecutor {
         self.channelKey = channelKey
         self.language = language
         self.maxInFlight = max(1, maxInFlight)
+        self.maxConsecutiveRebuilds = maxConsecutiveRebuilds
         let handler = StreamingShellHandler()
         self.shellHandler = handler
         setupShellChannel(connection: connection, handler: handler, generation: 0, language: language)
@@ -162,10 +163,15 @@ actor ChannelExecutor {
                 }
                 return promise.futureResult
             }
-            .flatMap { (chan: Channel) -> EventLoopFuture<Void> in
+            .flatMap { [weak self] (chan: Channel) -> EventLoopFuture<Void> in
                 // Persist the channel reference as soon as it's available
                 Task { [weak self] in
-                    await self?.setShellChannel(chan, generation: generation)
+                    guard let self else {
+                        // Nobody is left to close it.
+                        chan.close(mode: .all, promise: nil)
+                        return
+                    }
+                    await self.setShellChannel(chan, generation: generation)
                 }
                 return setupInteractiveShell(channel: chan, command: language.interpreterCommand)
             }

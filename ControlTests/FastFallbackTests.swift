@@ -371,6 +371,9 @@ struct FastFallbackTests {
         try await rig.manager.connect(host: "mac.local", username: "u", password: "p", accepting: newKey)
 
         #expect(rig.modes.record(for: "mac.local") == nil)
+        // On Fast already, so the control screen has no reason to reconnect.
+        #expect(rig.transports.last?.method == .streaming)
+        #expect(!rig.manager.shouldReconnect(host: "mac.local", username: "u", password: "p"))
     }
 
     // MARK: - Compatibility connections
@@ -427,6 +430,22 @@ struct FastFallbackTests {
 
         #expect(rig.transports[0].client.freshChannelCommands.count == 1)
         #expect(rig.modes.record(for: "mac.local")?.automatic?.appVersion == "1.9")
+    }
+
+    @Test func leavingTheAppDuringATestSendsNothingMore() async throws {
+        let rig = Rig()
+        rig.mac = { _, client in client.freshChannelDelay = .infinity }
+        moved(rig, underApp: "1.9", macOS: "27.3.0")
+        try await rig.connectAndReadVersion()
+        let client = rig.transports[0].client
+        #expect(await rig.wait(until: { !client.freshChannelCommands.isEmpty }))
+
+        rig.manager.handleScenePhaseChange(from: .active, to: .background)
+        await rig.wait(0.8)
+
+        #expect(client.oneOffCommands.isEmpty)
+        #expect(rig.modes.record(for: "mac.local")?.automatic?.appVersion == "1.9")
+        rig.manager.disconnect()
     }
 
     @Test func nothingIsTestedUnderTheSameVersions() async throws {
